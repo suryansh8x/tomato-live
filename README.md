@@ -1,8 +1,9 @@
-# Tomato Live — order dispatch & live tracking backend
+# Tomato Live — order dispatch & live tracking platform
 
-A multi-city backend for Tomato's delivery marketplace: idempotent ordering, a payment-gated order state machine, geo-indexed rider location pings, queue-driven nearest-rider dispatch with 30-second offers and capacity limits, surge-aware payout priority, 2-order route batching, per-actor/IP rate limiting, realtime customer tracking with live ETAs, signed payment webhooks, grounded AI support, and ops delay classification. Each city runs in its own Durable Object shard selected at the edge.
+A multi-city backend **and** frontend for Tomato's delivery marketplace: idempotent ordering, a payment-gated order state machine, geo-indexed rider location pings, queue-driven nearest-rider dispatch with 30-second offers and capacity limits, surge-aware payout priority, 2-order route batching, per-actor/IP rate limiting, realtime customer tracking with live ETAs, signed payment webhooks, grounded AI support, ops delay classification — plus a Preact console, customer tracking page, rider app and scenario lab served from the same Worker. Each city runs in its own Durable Object shard selected at the edge.
 
-- **Live API:** <https://tomato-live.ag-precisionforge3dprototyping.workers.dev>
+- **Live app:** <https://tomato-live.ag-precisionforge3dprototyping.workers.dev>
+- **Dispatch console:** <https://tomato-live.ag-precisionforge3dprototyping.workers.dev/> · **Customer tracking:** [/track](https://tomato-live.ag-precisionforge3dprototyping.workers.dev/track) · **Rider app:** [/rider](https://tomato-live.ag-precisionforge3dprototyping.workers.dev/rider) · **Scenario lab:** [/lab](https://tomato-live.ag-precisionforge3dprototyping.workers.dev/lab)
 - **Interactive docs:** <https://tomato-live.ag-precisionforge3dprototyping.workers.dev/docs>
 - **OpenAPI 3 JSON:** <https://tomato-live.ag-precisionforge3dprototyping.workers.dev/openapi.json>
 - **GitHub:** <https://github.com/suryansh8x/tomato-live>
@@ -16,11 +17,12 @@ Deployment flags on the live URL: `ENABLE_EVAL=true`, `OFFER_TIMEOUT_SECONDS=30`
 One Cloudflare Worker deployment contains a thin HTTP edge plus **one independent city coordinator Durable Object per city** (`TomatoCore`), each with its own embedded SQLite database, durable job queue, alarm-driven dispatch worker, surge calculator, rate-limit counters and SSE/WebSocket hub. The edge resolves the city (`X-City-Id` header, `?city=` query, or the `CITY_ID` default) and routes directly to `env.CORE.idFromName(city)`.
 
 ```
+Browser ── Preact SPA (console · /track · /rider · /lab) served by the same Worker
 Client / rider app / restaurant / payment provider
                     │  HTTPS + JWT, SSE or WebSocket
                     │  X-City-Id: blr  (or ?city=blr; default CITY_ID)
                     ▼
-   Worker edge (src/index.ts) ── /docs, /openapi.json, /health, CORS
+   Worker edge (src/index.ts) ── SPA + /assets/*, /docs, /openapi.json, /health, CORS
         │  resolveCity + rate-limit/actor context survive the hop
         ├──────────────────────────┬──────────────────────────┐
         ▼                          ▼                          ▼
@@ -36,13 +38,13 @@ Why this shape:
 - **Atomic invariants without distributed locks.** A Durable Object handles one event at a time and `transactionSync` wraps every state change. Dispatch, offer acceptance, capacity accounting, and idempotency are decided inside one SQLite transaction. Conditional `UPDATE … RETURNING` statements are the final guard.
 - **Dispatch is never inside an HTTP request.** `POST /api/orders/:id/status` with `READY` only inserts a job into `jobs` and sets an alarm. The alarm handler (`runAlarm` → `dispatchOrder`) chooses riders, writes offers, expires offers, and re-offers. `POST …/accept` only flips an already-created offer to accepted.
 - **Multi-city by construction, one deployable.** Every city is a separate Durable Object with isolated orders, riders, offers, jobs, rate-limit counters and tracking sockets. Adding a city needs no schema or code change — send `X-City-Id: <city>` (or `?city=`); `/api/cities/:city/summary` routes straight to that shard. See [Location write scaling](#how-do-location-writes-scale) for sharding further *within* a very large city.
-- **One deployable, no external services.** SQLite in the DO replaces a separate Redis/Postgres pair for city scale; the location store uses an indexed geohash-5 cell column, the durable lease-free queue is the `jobs` table, and rate limits use the same transactional store. No cross-city lock or shared queue exists.
+- **One deployable, no external services.** SQLite in the DO replaces a separate Redis/Postgres pair for city scale; the location store uses an indexed geohash-5 cell column, the durable lease-free queue is the `jobs` table, and rate limits use the same transactional store. No cross-city lock or shared queue exists. The frontend is built into two assets and embedded in the Worker bundle at build time, so there is no separate static host, CDN config or runtime dependency.
 
 Source layout:
 
 | Path | Role |
 | --- | --- |
-| `src/index.ts` | Worker edge: city resolution/shard routing (`X-City-Id`/`?city=`), `/api/cities/:city/summary`, landing, `/docs`, `/openapi.json`, `/health`, CORS, proxy to the selected city DO |
+| `src/index.ts` | Worker edge: SPA routes (`/`, `/ops`, `/track`, `/rider`, `/lab`), `/assets/app.js` + `/assets/app.css` with ETags, city resolution/shard routing (`X-City-Id`/`?city=`), `/api/cities/:city/summary`, `/api-info`, `/docs`, `/openapi.json`, `/health`, CORS, proxy to the selected city DO |
 | `src/core.ts` | Per-city Durable Object: schema + additive column migrations, SQL helpers, SSE/WebSocket stream opening, alarm hook |
 | `src/app.ts` | Router + all HTTP handlers, rate-limit enforcement/headers, auth/JWT checks, validation, error envelope |
 | `src/modules/orders.ts` | Order creation/idempotency, surge snapshots, ETA, serialization, state transitions |
@@ -61,6 +63,9 @@ Source layout:
 | `tests/unit/*` | 33 Vitest unit tests (geo/geohash/ETA, state machine, delay classifier, JWT, webhook signatures, surge/payout priority, city ids, rate-limit rules) |
 | `tests/integration.mjs` | 14 end-to-end scenarios (races, expiry, capacity, offline, SSE/WS, webhook, support, route batching, surge-aware priority, multi-city isolation, rate-limit 429) |
 | `scripts/simulate.mjs` | 100-rider / 200-order (configurable 300) moving-rider simulator |
+| `web/src/*` | Preact + TypeScript frontend (`app.tsx`, `views/*`, `components/*`, `demo.ts` scenario engine, `api.ts` client + SSE reader, `mapdata.ts` procedural map, `store.ts`, hand-written CSS in `css/*`) |
+| `scripts/build-web.mjs` | esbuild frontend build → `dist/web/app.{js,css}` → `src/generated/web-assets.ts` |
+| `scripts/ui-smoke.mjs` | Headless Chromium UI smoke test (`npm run test:ui`) against an isolated `ui-smoke` shard |
 
 ---
 
@@ -107,6 +112,43 @@ Current implementation (one isolated Durable Object per city, zero external infr
 **Multi-city scaling is implemented, not just documented.** The Worker edge resolves a city from `X-City-Id` / `?city=` (default `CITY_ID`) and routes to `env.CORE.idFromName(city)`, so every city gets its own SQLite store, queue, alarm worker, tracking hub and rate-limit table. City A's traffic, queue depth, surge and rate limits cannot affect City B; a city is added by sending its first request (no schema or deploy change). `GET /api/cities/:city/summary` addresses one shard directly for ops dashboards, and responses echo `X-City-Id`.
 
 **Scaling within a single very large city** (for example the 50k-orders/day target in one metropolis) is the next horizon: shard location rows by geohash-5 cell, use Redis `GEOADD`/`GEOSEARCH` (or PostGIS `GEOGRAPHY(Point)` + GiST) with `last_seen` TTLs for ping writes, and let dispatch shards consume `READY`/expiry events from a queue (SQS/Kafka/Redis Streams). Offers are claimed with a Lua script or `UPDATE … WHERE status='PENDING'` against a partitioned order store; tracking events fan out through Redis Pub/Sub. The surge, payout-priority, batching, capacity and API contracts remain unchanged — only the intra-city location/dispatch transport is swapped.
+
+---
+
+## Frontend
+
+The frontend is a **Preact 11 + TypeScript** single-page app bundled with esbuild (no React, no UI kit, no runtime dependencies). Its output is one JS file (~210 KiB) and one CSS file (~224 KiB including three bundled woff2 fonts as data URIs), embedded into the Worker as string constants by `scripts/build-web.mjs`. The Worker serves `/assets/app.js` and `/assets/app.css` with ETags and ten-minute caching, and returns the SPA shell for `/`, `/ops`, `/track`, `/rider` and `/lab`. Fonts, maps, icons and illustrations are all local — the page makes zero third-party network requests.
+
+### Surfaces
+
+| Route | Surface | What you can do |
+| --- | --- | --- |
+| `/` (or `/ops`) | **Dispatch console** | KPI strip with live sparklines; pan/zoom SVG city map with clustered kitchen markers, drop-off pins, rider markers, route lines and hover tooltips; dark **Surge index** card with threshold gauge and a live quote calculator (`GET /api/surge?total=`); dispatch pipeline; delay/risk monitor (`GET /api/ops/delays`); filterable, searchable orders table; order drawer with lifecycle stepper, fitted route map, admin state actions through the real state machine, items/payout breakdown, timeline, grounded AI chat and a live SSE event log. |
+| `/track` | **Customer tracking** | Look up an order with its ID + access token (or one click **Start a live demo order**); hero with editorial status headline, live ETA, lifecycle stepper and progress bar; animated map following the rider; rider card; timestamped activity timeline plus pushed event lines; items and surge breakdown; **Ask Tomato AI** grounded support chat. Shareable links use `?order=…&token=…`, which the app consumes, stores in the local session and strips from the address bar. |
+| `/rider` | **Rider app** | Create a demo rider (capacity 1–3) or resume a saved one from the actor forge; online/offline switch with 8 s location heartbeats; 1.2 s offer polling; offer cards with 30-second countdown rings, surge bonus, batch grouping and per-stop payouts; accept/decline with atomic batch accept; active delivery cards with pickup/drop-off actions and live distances; rider map; **auto-pilot** toggles (auto-accept, auto-ride, auto-demand) that run a full shift unattended; session earnings/delivery stats. |
+| `/lab` | **Scenario lab** | Three scripted scenarios with a dark live console (step checklist, timestamped log, elapsed time, run-again/cancel and deep links); **Actor forge** (`POST /api/eval/actors` with copyable JWTs and "Ride as"); **Order composer** (places and pays real orders, then hands off to Track or the console); **Surge calculator**; **Shard & session** tools (entity counts, API base copy, docs links, two-step shard reset). |
+
+A ⌘K / Ctrl-K command palette jumps between surfaces, starts scenarios, switches city shards and signs out. The console and rider surfaces support desktop, tablet and phone layouts (bottom tab bar, full-width drawer, touch-safe map tooltips), respect `prefers-reduced-motion`, and keep live regions labelled for assistive tech.
+
+### How it talks to the backend
+
+- **Everything is real API traffic.** The browser uses the same public endpoints, JWT roles and error envelope as any external client; there is no hidden admin backdoor. The console signs in through `POST /api/auth/login` with the documented demo credentials (auto sign-in on first load, manual login gate after sign-out or failure, `401` triggers re-authentication).
+- **Scenario engine (`web/src/demo.ts`).** Client-side orchestrator that creates actors via the eval hook and drives real orders: idempotent creation, browser-signed payment webhooks (HMAC-SHA256 with the documented test secret `whsec_aiopen_r2_test` — clearly a demo-only simulator), restaurant acceptance, READY, waiting for real dispatch offers, rider acceptance (single or batch), and live location pings along the route. Each run starts on a fresh spot around the city center on a golden-angle ring, so stale riders or previous orders don't interfere; the surge scenario scales the order wave to the shard's current free supply and cleans up unaccepted orders afterwards. Scenarios are time-compressed for demos (8–10 s) while every state-machine, payment, capacity and dispatch rule still applies.
+- **Realtime.** `/track` and the order drawer read `GET /api/orders/:id/track` as an SSE stream over `fetch`, so the `Authorization` header works; a resilient parser reconnects with backoff and the pages also poll as a fallback. Rider offer/order polling and heartbeat intervals are tuned well under the backend's per-actor rate limits.
+- **Custom map (`web/src/mapdata.ts`).** The stylized city map is generated deterministically in SVG from the city preset (street grid, blocks, building footprints, parks, lake/river/coast, arterials, district labels) and rendered in local kilometres with real lat/lng projection for markers. It needs no map tiles or API keys and supports all presets (`default`/`blr`, `del`, `mum`, `pun`, `hyd`) plus arbitrary custom shard ids.
+- **Persistence.** Admin JWT, city, actors and tracking/rider sessions live in `localStorage` per city shard. Customer tokens are the only credentials placed in share links; admin tokens stay local and are never embedded in URLs.
+
+### Build, run and test
+
+```bash
+npm install
+npm run build          # builds the frontend into src/generated/web-assets.ts, then bundles dist/index.js
+npm run build:web      # frontend only
+npm run dev            # rebuilds the frontend, then starts wrangler dev on :8787
+npm run test:ui        # headless Chromium smoke test against an isolated "ui-smoke" shard (needs CHROME_PATH or a cached Playwright Chromium)
+```
+
+`src/generated/web-assets.ts` is committed so `npm run typecheck`, tests and `wrangler deploy` work from a clean checkout; re-run `npm run build:web` whenever `web/` changes. The UI smoke test covers: empty-shard console with auto sign-in, running the Order journey scenario and seeing the live drawer, opening Track from the run console, grounded AI chat, rider auto-pilot delivering a test order, the scenario lab cards, and shard reset — asserting zero browser console errors.
 
 ---
 
@@ -435,6 +477,7 @@ npm test                    # 33 Vitest unit tests: geo/geohash/ETA, state machi
 npm run test:integration    # 14 end-to-end scenarios against a fresh local wrangler dev (short test clocks)
 npm run simulate            # 100 riders, 200 orders, live pings + signed payments + accepts + deliveries
 npm run typecheck
+npm run test:ui             # 8-check headless UI smoke test (see Frontend section)
 ```
 
 - `tests/integration.mjs` starts `wrangler dev` on a temporary port and persist directory with `OFFER_TIMEOUT_SECONDS=2`, `RIDER_OFFLINE_SECONDS=6`, `DISPATCH_GRACE_SECONDS=2`, `MAX_DISPATCH_RETRIES=3`; set `BASE_URL=https://…` to run against an existing deployment (long-clock tests are skipped; add `ALLOW_RESET=1` to use `/api/eval/reset` between scenarios).
@@ -493,7 +536,7 @@ npx wrangler secret put ADMIN_PASSWORD
 npx wrangler deploy                                # builds src/index.ts, applies migration v1, enables workers.dev route
 ```
 
-`npm run build` produces `dist/index.js` with esbuild for direct API uploads. SQLite schema migration is idempotent (`CREATE TABLE IF NOT EXISTS` plus `ensureColumn`/`ALTER TABLE ADD COLUMN` for v1.1 surge/payout/priority fields, so existing city DOs upgrade in place without losing data); the DO migration tag `v1` creates the SQLite-backed class (`new_sqlite_classes: ["TomatoCore"]`).
+`npm run build` rebuilds the embedded frontend and produces `dist/index.js` with esbuild for direct API uploads. Run `npm run build:web` before `wrangler deploy` if you changed anything under `web/`. SQLite schema migration is idempotent (`CREATE TABLE IF NOT EXISTS` plus `ensureColumn`/`ALTER TABLE ADD COLUMN` for v1.1 surge/payout/priority fields, so existing city DOs upgrade in place without losing data); the DO migration tag `v1` creates the SQLite-backed class (`new_sqlite_classes: ["TomatoCore"]`).
 
 ---
 
@@ -510,6 +553,7 @@ npx wrangler deploy                                # builds src/index.ts, applie
 | AI support + ops | Deterministic tool-calling agent with full trace; no status invented; ops overview/classify endpoints with order-based and text taxonomies |
 | Bonus | 2-order batch on one rider/route (READY-before-dispatch and merge-with-existing-offer cases); **surge-aware payout priority** (`/api/surge` quotes, surge fee/payout fields, 1.25× test and high-payout-first dispatch); **fixed-window rate limiting** (per-actor/IP buckets, atomic SQLite counters, 429 + Retry-After + X-RateLimit headers); 12-order race test; 100-rider moving simulator |
 | Multi-city | One isolated Durable Object per city selected by `X-City-Id`/`?city=` (default `CITY_ID`); direct `/api/cities/:city/summary` routing; two-city isolation integration test; responses echo `X-City-Id` |
+| Frontend | Preact + TypeScript SPA served from the same Worker: dispatch console with procedural SVG map, live SSE order drawer, surge calculator, delay monitor; customer tracking page with shareable links and grounded AI chat; rider app with countdown offers, batching, heartbeats and auto-pilot; scenario lab with scripted runs, actor forge, order composer and shard reset; responsive layouts and headless UI smoke test (`npm run test:ui`) |
 
 Deliberate limits, stated plainly:
 
@@ -518,4 +562,5 @@ Deliberate limits, stated plainly:
 - **Support agent is deterministic rather than LLM-generated.** This is a feature for groundedness: every sentence is templated from tool results and the full tool trace is returned. Swapping in an LLM tool-calling loop would preserve the tool layer.
 - **Payments are a mock provider**; refunds/partial capture are out of scope. Payment success records the reported amount; the signed event is authoritative. Surge fees/payouts are computed and reported, not charged through the mock webhook; `total` stays the base total.
 - **SSE/WebSocket fan-out is in-memory inside the DO**; clients that reconnect get a fresh snapshot. The hub cleans up on stream cancellation/abort and heartbeat failures.
+- **The frontend is a demo console, not a production consumer app.** Admin sign-in auto-fills the documented demo credentials; payments in scenarios are simulated in the browser with the documented test webhook secret; rider sign-in uses eval-actor tokens instead of phone OTP; the map is a synthetic SVG illustration rather than real street tiles. All of these sit behind the same APIs a production client would call.
 - **Rate limiter is fixed-window per city DO**, not a globally distributed limiter across cities; that matches the per-city shard isolation and needs no external store. An attacker spreading requests across many city ids gets separate per-actor buckets in each city.

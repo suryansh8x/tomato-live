@@ -4,8 +4,64 @@ import { errorBody } from "./lib/errors";
 import { normalizeCityId } from "./lib/city";
 import { docsHtml } from "./docs";
 import { openapiDocument } from "./openapi";
+import { APP_CSS, APP_JS } from "./generated/web-assets";
 
 export { TomatoCore };
+
+const APP_VERSION = "1.2.0";
+const SPA_PATHS = new Set(["/", "/ops", "/track", "/rider", "/lab"]);
+
+function fnv1a(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+const JS_ETAG = `"js-${fnv1a(APP_JS)}"`;
+const CSS_ETAG = `"css-${fnv1a(APP_CSS)}"`;
+
+function assetResponse(request: Request, body: string, contentType: string, etag: string): Response {
+  const headers = new Headers({
+    "Content-Type": contentType,
+    "Cache-Control": "public, max-age=600",
+    ETag: etag,
+    "X-Content-Type-Options": "nosniff",
+  });
+  if (request.headers.get("if-none-match") === etag) {
+    return new Response(null, { status: 304, headers });
+  }
+  return new Response(body, { status: 200, headers });
+}
+
+const FAVICON =
+  "data:image/svg+xml," +
+  encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path d="M16 30.5c6.7 0 11.6-4.4 11.6-10.7C27.6 13.3 22.8 9.4 16 9.4S4.4 13.3 4.4 19.8C4.4 26.1 9.3 30.5 16 30.5Z" fill="#E23A2E"/><path d="M16 10.4c-3.2-1.7-6.1-1.5-8.5.5 2.7 1.6 5.5 1.6 8.5-.5Zm0 0c3.2-1.7 6.1-1.5 8.5.5-2.7 1.6-5.5 1.6-8.5-.5Zm0 0c-1.2-2.3-1.1-4.4.2-6.4 1.2 2 1.2 4.1-.2 6.4Z" fill="#1F7A4C"/></svg>`,
+  );
+
+function appHtml(): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Tomato Live — Dispatch & live order tracking</title>
+<meta name="description" content="Tomato Live: a production-style order dispatch and live tracking console — live city map, surge pricing, rider app, customer tracking and grounded AI support.">
+<meta name="theme-color" content="#F3EFE7">
+<link rel="icon" href="${FAVICON}">
+<style>html,body{background:#f3efe7;margin:0}.boot{min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f3efe7;color:#1c1713;font-family:system-ui,-apple-system,'Segoe UI',sans-serif}.boot-inner{display:flex;flex-direction:column;align-items:center;gap:14px}.boot strong{font-size:20px;letter-spacing:-.04em}.boot span{font-size:12.5px;color:#786f65}.boot i{width:28px;height:28px;border-radius:50%;border:2.5px solid #e8e1d5;border-top-color:#e23a2e;animation:bootspin .8s linear infinite}@keyframes bootspin{to{transform:rotate(360deg)}}</style>
+<link rel="stylesheet" href="/assets/app.css?v=${APP_VERSION}">
+</head>
+<body>
+<div id="app"><div class="boot"><div class="boot-inner"><i></i><strong>tomato<span style="color:#e23a2e">live</span></strong><span>Warming up the dispatch console…</span></div></div></div>
+<noscript><div style="padding:24px;font-family:system-ui,sans-serif;text-align:center">Tomato Live's console, customer tracking and rider app need JavaScript. The API is still available — see <a href="/docs">/docs</a> for the OpenAPI reference.</div></noscript>
+<script src="/assets/app.js?v=${APP_VERSION}" defer></script>
+</body>
+</html>`;
+}
 
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -53,11 +109,23 @@ export default {
     }
 
     try {
-      if (url.pathname === "/" && method === "GET") return html(LANDING_HTML);
+      // Frontend assets (Preact app + bundled CSS/fonts, embedded at build time).
+      if (method === "GET" && url.pathname === "/assets/app.js") {
+        return assetResponse(request, APP_JS, "text/javascript; charset=utf-8", JS_ETAG);
+      }
+      if (method === "GET" && url.pathname === "/assets/app.css") {
+        return assetResponse(request, APP_CSS, "text/css; charset=utf-8", CSS_ETAG);
+      }
+      if (method === "GET" && url.pathname === "/favicon.ico") {
+        return new Response(null, { status: 204, headers: { "Cache-Control": "public, max-age=86400" } });
+      }
+      const normalizedPath = url.pathname.replace(/\/+$/, "") || "/";
+      if (method === "GET" && SPA_PATHS.has(normalizedPath)) return html(appHtml());
+      if (url.pathname === "/api-info" && method === "GET") return html(LANDING_HTML);
       if (url.pathname === "/docs" || url.pathname === "/docs/") return html(docsHtml());
       if (url.pathname === "/openapi.json" && method === "GET") return json(openapiDocument(env, url));
       if ((url.pathname === "/health" || url.pathname === "/api/health") && method === "GET") {
-        return json({ status: "ok", service: "tomato-live", time: new Date().toISOString(), version: "1.1.0" });
+        return json({ status: "ok", service: "tomato-live", time: new Date().toISOString(), version: APP_VERSION });
       }
 
       if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
