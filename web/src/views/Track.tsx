@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ApiError, fetchOrder, streamOrder, type Cancelable, type StreamState } from "../api";
+import { ApiError, fetchOrder, friendlyError, streamOrder, type Cancelable, type StreamState } from "../api";
 import { Icon, Logo } from "../components/Icon";
 import { MapView, type MapMarker, type MapRoute } from "../components/MapView";
 import { SurfaceHeader } from "../components/SurfaceHeader";
@@ -139,10 +139,9 @@ function TrackLanding({ notice }: { notice?: string | null }) {
       if (err instanceof ApiError) {
         if (err.status === 401 || err.status === 403) setFormError("That token can't open this order. Check the token from your tracking link.");
         else if (err.status === 404) setFormError(`No order “${id}” exists in shard “${city}”.`);
-        else if (err.status === 429) setFormError(`Too many attempts — try again in ${err.retryAfter ?? 30}s.`);
-        else setFormError(err.message);
+        else setFormError(friendlyError(err));
       } else {
-        setFormError(err instanceof Error ? err.message : "Could not reach the tracking service.");
+        setFormError(friendlyError(err));
       }
     } finally {
       setBusy(false);

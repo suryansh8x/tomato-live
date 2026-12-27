@@ -1,5 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
-import { loginAdmin } from "./api";
+import { friendlyError, loginAdmin } from "./api";
 import { normalizeCityId } from "./cities";
 import type { Actors, CitySummary, DemoRun, Session, View } from "./types";
 import { loadValue, removeValue, saveValue } from "./utils";
@@ -235,8 +235,7 @@ export async function ensureAdmin(force = false): Promise<string | null> {
       setState({ adminToken: res.token, adminStatus: "ready", adminError: null, loggedOut: false });
       return res.token;
     } catch (err) {
-      const message = err instanceof Error ? err.message : "Sign in failed";
-      setState({ adminStatus: "error", adminError: message });
+      setState({ adminStatus: "error", adminError: friendlyError(err) });
       return null;
     } finally {
       loginInFlight = null;
@@ -254,8 +253,7 @@ export async function manualLogin(email: string, password: string): Promise<bool
     setState({ adminToken: res.token, adminStatus: "ready", adminError: null, loggedOut: false });
     return true;
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Sign in failed";
-    setState({ adminStatus: "error", adminError: message });
+    setState({ adminStatus: "error", adminError: friendlyError(err) });
     return false;
   }
 }
@@ -338,7 +336,7 @@ export function dismissToast(id: number): void {
 }
 
 export function toastError(err: unknown, title = "Something went wrong"): void {
-  const message = err instanceof Error ? err.message : typeof err === "string" ? err : "Unexpected error";
+  const message = typeof err === "string" ? err : friendlyError(err);
   toast({ title, text: message, tone: "error" });
 }
 

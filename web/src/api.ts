@@ -34,6 +34,20 @@ export class ApiError extends Error {
   }
 }
 
+/** Human-friendly error text for common backend failure modes. */
+export function friendlyError(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.status === 500 || err.code === "INTERNAL_ERROR") {
+      return "The city shard is unavailable right now. On Cloudflare's free plan this usually means the Workers Free daily quota for Durable Objects is used up — it resets at 00:00 UTC and no redeploy is needed.";
+    }
+    if (err.status === 429 || err.code === "RATE_LIMITED") {
+      return `Rate limited — try again in ${err.retryAfter ?? 60}s.`;
+    }
+    return err.message;
+  }
+  return err instanceof Error ? err.message : "Unexpected error";
+}
+
 export function isAbortError(err: unknown): boolean {
   return !!err && typeof err === "object" && (err as { name?: string }).name === "AbortError";
 }

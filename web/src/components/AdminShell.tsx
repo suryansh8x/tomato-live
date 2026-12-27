@@ -263,7 +263,7 @@ function LoginGate() {
           <div class="login-error" role="alert">
             <Icon name="alert-circle" size={16} />
             <div>
-              <strong>Automatic demo sign-in failed</strong>
+              <strong>{/quota|unavailable/i.test(adminError) ? "The demo shard is temporarily unavailable" : "Automatic demo sign-in failed"}</strong>
               <span>{adminError}</span>
             </div>
           </div>

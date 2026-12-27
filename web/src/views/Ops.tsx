@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ApiError, fetchDelays, fetchOrder, fetchOrders, fetchStats, fetchSurge } from "../api";
+import { ApiError, fetchDelays, fetchOrder, fetchOrders, fetchStats, fetchSurge, friendlyError } from "../api";
 import { OpsMapLegend, buildOpsMapModel } from "../components/opsmap";
 import { OrderDrawer } from "../components/OrderDrawer";
 import { Icon } from "../components/Icon";
@@ -152,7 +152,7 @@ export function OpsView() {
           invalidateAdmin();
           return;
         }
-        setError(err instanceof Error ? err.message : "Could not load shard data");
+        setError(friendlyError(err));
         setLoading(false);
       }
     };

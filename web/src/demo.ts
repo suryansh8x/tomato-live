@@ -7,6 +7,7 @@ import {
   declineOffer,
   fetchOffers,
   fetchSurge,
+  friendlyError,
   payOrderDemo,
   postLocation,
   updateOrderStatus,
@@ -752,7 +753,7 @@ export async function runScenario(kind: DemoKind, hooks: ScenarioHooks = {}): Pr
       });
       toast({ title: `${def.title} cancelled`, text: "Any orders already created stay in the city shard.", tone: "info" });
     } else {
-      const message = err instanceof Error ? err.message : "Unexpected scenario error";
+      const message = friendlyError(err);
       mutateRun(runId, (draft) => {
         draft.status = "error";
         draft.finishedAt = Date.now();

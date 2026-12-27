@@ -536,7 +536,11 @@ npx wrangler secret put ADMIN_PASSWORD
 npx wrangler deploy                                # builds src/index.ts, applies migration v1, enables workers.dev route
 ```
 
-`npm run build` rebuilds the embedded frontend and produces `dist/index.js` with esbuild for direct API uploads. Run `npm run build:web` before `wrangler deploy` if you changed anything under `web/`. SQLite schema migration is idempotent (`CREATE TABLE IF NOT EXISTS` plus `ensureColumn`/`ALTER TABLE ADD COLUMN` for v1.1 surge/payout/priority fields, so existing city DOs upgrade in place without losing data); the DO migration tag `v1` creates the SQLite-backed class (`new_sqlite_classes: ["TomatoCore"]`).
+`npm run build` rebuilds the embedded frontend and produces `dist/index.js` with esbuild for direct API uploads. Run `npm run build:web` before `wrangler deploy` if you changed anything under `web/`.
+
+> **Workers Free quota note.** On Cloudflare's Workers Free plan, SQLite-backed Durable Objects are capped at 5 million rows read and 100,000 rows written per day per account. If the account exceeds either limit, every Durable Object in that account refuses to start until the limits reset at **00:00 UTC** (the Worker edge, static frontend, `/docs` and `/health` keep working; API calls fail and the console shows a clear quota message). Heavy live simulator or integration runs can exhaust the write budget, so prefer local `wrangler dev` for load tests or use a Workers Paid plan.
+
+SQLite schema migration is idempotent (`CREATE TABLE IF NOT EXISTS` plus `ensureColumn`/`ALTER TABLE ADD COLUMN` for v1.1 surge/payout/priority fields, so existing city DOs upgrade in place without losing data); the DO migration tag `v1` creates the SQLite-backed class (`new_sqlite_classes: ["TomatoCore"]`).
 
 ---
 
