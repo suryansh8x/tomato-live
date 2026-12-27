@@ -91,7 +91,7 @@ export function OpsView() {
 
   const now = useNow(1000);
 
-  // ----- Data loading: core every 3s, surge every 5s, delays every 6s -----
+  // ----- Data loading: core every 4s, surge every 7s, delays every 9s (drawer SSE stays push-based) -----
   useEffect(() => {
     if (!token) return;
     let cancelled = false;
@@ -180,9 +180,9 @@ export function OpsView() {
     void loadCore();
     void loadSurge();
     void loadDelays();
-    coreTimer = window.setInterval(loadCore, 3000);
-    surgeTimer = window.setInterval(loadSurge, 5000);
-    delayTimer = window.setInterval(loadDelays, 6000);
+    coreTimer = window.setInterval(loadCore, 4000);
+    surgeTimer = window.setInterval(loadSurge, 7000);
+    delayTimer = window.setInterval(loadDelays, 9000);
     const onVisible = () => {
       if (!document.hidden) {
         void loadCore();
@@ -511,7 +511,7 @@ export function OpsView() {
             <div class="orders-head">
               <div>
                 <h2 class="card-title">Orders</h2>
-                <p class="card-sub">Newest first · click a row to open live tracking</p>
+                <p class="card-sub">Newest first · refreshes every 4s · click a row for live tracking</p>
               </div>
               <div class="orders-tools">
                 <div class="search-field">
@@ -675,7 +675,7 @@ export function OpsView() {
               </span>
               <span class="orders-foot-live">
                 <LiveDot tone={error ? "amber" : "basil"} pulse={!error} />
-                {error ? "Reconnecting" : "Auto-refresh 3s"}
+                {error ? "Reconnecting" : "Auto-refresh 4s"}
               </span>
             </footer>
           </section>

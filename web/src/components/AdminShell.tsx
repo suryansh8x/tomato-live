@@ -55,7 +55,7 @@ export function AdminShell({ children }: { children: ComponentChildren }) {
     };
     setState({ citySummary: null });
     void load();
-    const timer = window.setInterval(load, 5000);
+    const timer = window.setInterval(load, 8000);
     const onVisible = () => {
       if (!document.hidden) void load();
     };
@@ -167,7 +167,7 @@ export function AdminShell({ children }: { children: ComponentChildren }) {
           </div>
           <div class="topbar-right">
             <CityMenu />
-            <span class="live-pill" title="Shard summary refreshes every 5 seconds">
+            <span class="live-pill" title="Shard summary refreshes every 8 seconds">
               <LiveDot tone={citySummary ? "basil" : "gray"} pulse={Boolean(citySummary)} />
               <span class="live-pill-text">
                 <strong>Live</strong>

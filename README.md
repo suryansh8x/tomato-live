@@ -2,14 +2,15 @@
 
 A multi-city backend **and** frontend for Tomato's delivery marketplace: idempotent ordering, a payment-gated order state machine, geo-indexed rider location pings, queue-driven nearest-rider dispatch with 30-second offers and capacity limits, surge-aware payout priority, 2-order route batching, per-actor/IP rate limiting, realtime customer tracking with live ETAs, signed payment webhooks, grounded AI support, ops delay classification — plus a Preact console, customer tracking page, rider app and scenario lab served from the same Worker. Each city runs in its own Durable Object shard selected at the edge.
 
-- **Live app:** <https://tomato-live.ag-precisionforge3dprototyping.workers.dev>
-- **Dispatch console:** <https://tomato-live.ag-precisionforge3dprototyping.workers.dev/> · **Customer tracking:** [/track](https://tomato-live.ag-precisionforge3dprototyping.workers.dev/track) · **Rider app:** [/rider](https://tomato-live.ag-precisionforge3dprototyping.workers.dev/rider) · **Scenario lab:** [/lab](https://tomato-live.ag-precisionforge3dprototyping.workers.dev/lab)
-- **Interactive docs:** <https://tomato-live.ag-precisionforge3dprototyping.workers.dev/docs>
-- **OpenAPI 3 JSON:** <https://tomato-live.ag-precisionforge3dprototyping.workers.dev/openapi.json>
+- **Live app:** <https://tomato-live.suryansh8x.workers.dev>
+- **Dispatch console:** <https://tomato-live.suryansh8x.workers.dev/> · **Customer tracking:** [/track](https://tomato-live.suryansh8x.workers.dev/track) · **Rider app:** [/rider](https://tomato-live.suryansh8x.workers.dev/rider) · **Scenario lab:** [/lab](https://tomato-live.suryansh8x.workers.dev/lab)
+- **Interactive docs:** <https://tomato-live.suryansh8x.workers.dev/docs>
+- **OpenAPI 3 JSON:** <https://tomato-live.suryansh8x.workers.dev/openapi.json>
+- **Second deployment (same code, org account):** <https://tomato-live.ag-precisionforge3dprototyping.workers.dev> — shares the org account's Workers Free Durable Objects daily quota; if that allowance is exhausted it resumes at 00:00 UTC.
 - **GitHub:** <https://github.com/suryansh8x/tomato-live>
 
 
-> If the live console shows a “temporarily unavailable” / quota notice, the shared demo account has used up its Workers Free daily Durable Objects row allowance (5M rows read / 100k rows written per account). It resets at 00:00 UTC and needs no redeploy. Run `npm run dev` locally to use the whole app immediately.
+> The primary live URL runs on a dedicated Workers Free account so its Durable Objects quota is not shared with other apps. If a deployment ever shows the “temporarily unavailable” / quota notice, that account has used up its daily Durable Objects row allowance (5M rows read / 100k rows written per account): it resets at 00:00 UTC with no redeploy needed, and `npm run dev` always runs the whole app locally.
 
 Deployment flags on the live URL: `ENABLE_EVAL=true`, `OFFER_TIMEOUT_SECONDS=30`, `RIDER_OFFLINE_SECONDS=60`, `ENABLE_SURGE=true`, `SURGE_MAX_MULTIPLIER=3`, `RATE_LIMIT_ENABLED=true`, `DISPATCH_DEBOUNCE_MS=250`, `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, `ADMIN_EMAIL=admin@tomato.local`, `ADMIN_PASSWORD=tomato-admin-demo`.
 
