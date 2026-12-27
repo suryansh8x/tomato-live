@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { ApiError, askSupport } from "../api";
+import { ApiError, askSupport, serverNow } from "../api";
 import type { ChatMessage, SupportAnswer } from "../types";
 import { cx, formatClockSeconds } from "../utils";
 import { Icon } from "./Icon";
@@ -52,7 +52,7 @@ export function SupportChat({ city, token, orderId, chips, className, greeting, 
   async function send(text: string): Promise<void> {
     const question = text.trim();
     if (!question || pending) return;
-    const userMessage: ChatMessage = { id: messageSeq++, role: "user", text: question, createdAt: Date.now() };
+    const userMessage: ChatMessage = { id: messageSeq++, role: "user", text: question, createdAt: serverNow() };
     setMessages((prev) => [...prev, userMessage]);
     setInput("");
     setPending(true);
@@ -62,7 +62,7 @@ export function SupportChat({ city, token, orderId, chips, className, greeting, 
       const answer = await askSupport(city, token, question, orderId);
       setMessages((prev) => [
         ...prev,
-        { id: messageSeq++, role: "assistant", text: answer.answer, createdAt: Date.now(), answer },
+        { id: messageSeq++, role: "assistant", text: answer.answer, createdAt: serverNow(), answer },
       ]);
     } catch (err) {
       const apiErr = err instanceof ApiError ? err : null;
@@ -71,7 +71,7 @@ export function SupportChat({ city, token, orderId, chips, className, greeting, 
         : "I couldn't reach the support service. Please try again.";
       setMessages((prev) => [
         ...prev,
-        { id: messageSeq++, role: "assistant", text: message, createdAt: Date.now(), error: true },
+        { id: messageSeq++, role: "assistant", text: message, createdAt: serverNow(), error: true },
       ]);
     } finally {
       setPending(false);

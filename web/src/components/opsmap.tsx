@@ -1,3 +1,4 @@
+import { serverNow } from "../api";
 import type { Order } from "../types";
 import { etaText, humanStatus, plural, remainingEta, shortId } from "../utils";
 import { Icon } from "./Icon";
@@ -88,7 +89,7 @@ export function buildOpsMapModel(orders: Order[], selected: Order | null, onSele
     }
     const drop = order.delivery;
     if (drop) {
-      const eta = remainingEta(order, Date.now());
+      const eta = remainingEta(order, serverNow());
       markers.push({
         id: `drop-${order.id}`,
         kind: "dropoff",
@@ -143,7 +144,7 @@ export function buildOpsMapModel(orders: Order[], selected: Order | null, onSele
 
     if (dropPoint && (assigned || completed)) {
       const tone = s.status === "PICKED_UP" ? "violet" : s.status === "DELIVERED" ? "basil" : s.status === "CANCELLED" ? "gray" : "amber";
-      const eta = remainingEta(s, Date.now());
+      const eta = remainingEta(s, serverNow());
       markers.push({
         id: `sel-drop-${s.id}`,
         kind: "dropoff",

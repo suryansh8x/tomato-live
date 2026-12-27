@@ -8,6 +8,7 @@ import {
   fetchOrders,
   fetchRider,
   postLocation,
+  serverNow,
   updateOrderStatus,
 } from "../api";
 import { Icon, type IconName } from "../components/Icon";
@@ -300,7 +301,7 @@ function RiderConsole({
   const [activity, setActivity] = useState<ActivityRow[]>([]);
   const [spawning, setSpawning] = useState(false);
   const [sentCount, setSentCount] = useState(0);
-  const [onlineSince, setOnlineSince] = useState(() => Date.now());
+  const [onlineSince, setOnlineSince] = useState(() => serverNow());
   const [autoBlock, setAutoBlock] = useState<{ key: string; at: number } | null>(null);
 
   const now = useNow(250);
@@ -316,7 +317,7 @@ function RiderConsole({
   const spawningRef = useRef(false);
   const actionLocksRef = useRef(new Set<string>());
   const riderGoneRef = useRef(false);
-  const mountAtRef = useRef(Date.now());
+  const sessionBaselineRef = useRef<Set<string> | null>(null);
 
   const activeOrders = useMemo(
     () =>
@@ -332,7 +333,11 @@ function RiderConsole({
     () => orders.filter((order) => order.rider_id === riderId && order.status === "DELIVERED").sort((a, b) => Date.parse(b.delivered_at ?? "") - Date.parse(a.delivered_at ?? "")),
     [orders, riderId],
   );
-  const sessionDelivered = deliveredOrders.filter((order) => Date.parse(order.delivered_at ?? "") >= mountAtRef.current);
+  // Session stats count orders delivered after this console opened. Compare against the ids
+  // already delivered on the first poll rather than timestamps, so browser/server clock skew
+  // can never hide a fresh delivery.
+  const baselineDelivered = sessionBaselineRef.current;
+  const sessionDelivered = deliveredOrders.filter((order) => !(baselineDelivered?.has(order.id) ?? false));
   const sessionEarnings = sessionDelivered.reduce((sum, order) => sum + (order.rider_payout ?? 0), 0);
   const sessionCount = sessionDelivered.length;
   const sessionEarned = sessionEarnings;
@@ -442,7 +447,12 @@ function RiderConsole({
       if (document.hidden) return;
       try {
         const res = await fetchOrders(city, riderToken, { limit: 20 });
-        if (!cancelled) setOrders(res.orders);
+        if (!cancelled) {
+          if (sessionBaselineRef.current === null) {
+            sessionBaselineRef.current = new Set(res.orders.filter((order) => order.status === "DELIVERED").map((order) => order.id));
+          }
+          setOrders(res.orders);
+        }
       } catch (err) {
         if (err instanceof ApiError && err.status === 404) handleRiderGone();
       }
@@ -640,7 +650,7 @@ function RiderConsole({
       pushActivity("Went offline — heartbeats stopped", "warn");
     } else {
       setOnline(true);
-      setOnlineSince(Date.now());
+      setOnlineSince(serverNow());
       pushActivity("Went online — heartbeats on", "success");
     }
   }

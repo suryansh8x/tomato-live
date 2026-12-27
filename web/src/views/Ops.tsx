@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ApiError, fetchDelays, fetchOrder, fetchOrders, fetchStats, fetchSurge, friendlyError } from "../api";
+import { ApiError, fetchDelays, fetchOrder, fetchOrders, fetchStats, fetchSurge, friendlyError, serverNow } from "../api";
 import { OpsMapLegend, buildOpsMapModel } from "../components/opsmap";
 import { OrderDrawer } from "../components/OrderDrawer";
 import { Icon } from "../components/Icon";
@@ -128,7 +128,7 @@ export function OpsView() {
         setOrders(ordersRes.orders);
         setStats(statsRes);
         setError(null);
-        setLastUpdated(Date.now());
+        setLastUpdated(serverNow());
         setLoading(false);
         const by = statsRes.orders.by_status;
         const active = (by.ACCEPTED ?? 0) + (by.READY ?? 0) + (by.PICKED_UP ?? 0);

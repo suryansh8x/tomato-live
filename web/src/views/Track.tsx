@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { ApiError, fetchOrder, friendlyError, streamOrder, type Cancelable, type StreamState } from "../api";
+import { ApiError, fetchOrder, friendlyError, serverNow, streamOrder, type Cancelable, type StreamState } from "../api";
 import { Icon, Logo } from "../components/Icon";
 import { MapView, type MapMarker, type MapRoute } from "../components/MapView";
 import { SurfaceHeader } from "../components/SurfaceHeader";
@@ -414,7 +414,7 @@ function TrackSession({ city, orderId, token, shareable }: { city: string; order
         hasSnapshot = true;
         setLoading(false);
         setFailure(null);
-        if (Date.now() - lastSseAtRef.current > 1600) setOrder(fresh);
+        if (serverNow() - lastSseAtRef.current > 1600) setOrder(fresh);
       } catch (err) {
         if (cancelled) return;
         setLoading(false);
@@ -435,7 +435,7 @@ function TrackSession({ city, orderId, token, shareable }: { city: string; order
 
     handle = streamOrder(city, token, orderId, {
       onEvent(event) {
-        lastSseAtRef.current = Date.now();
+        lastSseAtRef.current = serverNow();
         if (event.order) {
           hasSnapshot = true;
           setOrder(event.order);
@@ -445,7 +445,7 @@ function TrackSession({ city, orderId, token, shareable }: { city: string; order
         if (event.type !== "location" && event.type !== "snapshot") {
           const row: FeedRow = {
             type: event.type,
-            time: Date.now(),
+            time: serverNow(),
             message: typeof event.message === "string" ? event.message : undefined,
             status: typeof event.status === "string" ? event.status : undefined,
             previous: typeof event.previous_status === "string" ? event.previous_status : undefined,

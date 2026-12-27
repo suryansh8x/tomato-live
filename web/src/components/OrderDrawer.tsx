@@ -4,6 +4,7 @@ import {
   cancelOrder,
   fetchOrder,
   payOrderDemo,
+  serverNow,
   streamOrder,
   updateOrderStatus,
   type StreamState,
@@ -101,11 +102,11 @@ export function OrderDrawer({ city, token, order, onClose, onOrderUpdate, onOpen
     setStreamState("connecting");
     const handle = streamOrder(city, token, orderId, {
       onEvent(event) {
-        const time = event.timestamp ? Date.parse(event.timestamp) || Date.now() : Date.now();
+        const time = event.timestamp ? Date.parse(event.timestamp) || serverNow() : serverNow();
         if (event.type === "location") {
           setEvents((prev) => {
             const [head, ...rest] = prev;
-            if (head && head.type === "location" && Date.now() - head.time < 1600) {
+            if (head && head.type === "location" && serverNow() - head.time < 1600) {
               return [{ ...head, time }, ...rest];
             }
             return [{ type: "location", time }, ...prev].slice(0, 12);
@@ -548,7 +549,7 @@ function heroLine(order: Order): string {
 function etaHeadline(order: Order): string {
   if (order.status === "DELIVERED") return "0 min";
   if (order.status === "CANCELLED") return "—";
-  if (order.status === "PLACED") return etaText(remainingEta(order, Date.now())) === "—" ? "—" : `~${Math.max(1, Math.round((order.eta_seconds ?? 0) / 60))} min`;
+  if (order.status === "PLACED") return etaText(remainingEta(order, serverNow())) === "—" ? "—" : `~${Math.max(1, Math.round((order.eta_seconds ?? 0) / 60))} min`;
   if (typeof order.eta_seconds === "number" && order.eta_seconds <= 0) return "now";
   return order.eta_minutes !== null && order.eta_minutes !== undefined ? `${Math.max(1, Math.round(order.eta_minutes))} min` : "—";
 }

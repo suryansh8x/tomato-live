@@ -48,6 +48,32 @@ export function friendlyError(err: unknown): string {
   return err instanceof Error ? err.message : "Unexpected error";
 }
 
+let serverClockOffsetMs = 0;
+
+/**
+ * Current time according to the backend's clock. Cloudflare edge clocks and the browser clock
+ * can differ by tens of seconds, so anything compared with server timestamps (offer expiry,
+ * ETA, "last push") uses this instead of Date.now().
+ */
+export function serverNow(): number {
+  return Date.now() + serverClockOffsetMs;
+}
+
+export function clockOffsetMs(): number {
+  return serverClockOffsetMs;
+}
+
+function syncClockFromResponse(res: Response, sentAt: number): void {
+  const header = res.headers.get("date");
+  if (!header) return;
+  const server = Date.parse(header);
+  if (!Number.isFinite(server)) return;
+  const received = Date.now();
+  const sample = server - (sentAt + received) / 2;
+  if (Math.abs(sample) > 5 * 60_000) return;
+  serverClockOffsetMs = sample;
+}
+
 export function isAbortError(err: unknown): boolean {
   return !!err && typeof err === "object" && (err as { name?: string }).name === "AbortError";
 }
@@ -84,12 +110,14 @@ async function request<T>(method: string, path: string, opts: RequestOptions = {
     headers["Content-Type"] = "application/json";
   }
   let res: Response;
+  const sentAt = Date.now();
   try {
     res = await fetch(path, { method, headers, body, signal: opts.signal, cache: "no-store" });
   } catch (err) {
     if (isAbortError(err)) throw err;
     throw new ApiError(0, "NETWORK_ERROR", "Cannot reach the Tomato Live API. Check your connection and try again.");
   }
+  syncClockFromResponse(res, sentAt);
   const text = await res.text();
   let json: unknown = null;
   if (text) {
@@ -320,6 +348,7 @@ export function streamOrder(city: string, token: string, orderId: string, handle
     handlers.onState(attempt === 0 ? "connecting" : "reconnecting");
     controller = new AbortController();
     try {
+      const sentAt = Date.now();
       const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/track`, {
         method: "GET",
         headers: {
@@ -330,6 +359,7 @@ export function streamOrder(city: string, token: string, orderId: string, handle
         signal: controller.signal,
         cache: "no-store",
       });
+      syncClockFromResponse(res, sentAt);
       if (!res.ok || !res.body) {
         let detail = `Stream failed (${res.status})`;
         try {

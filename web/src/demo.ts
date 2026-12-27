@@ -10,6 +10,7 @@ import {
   friendlyError,
   payOrderDemo,
   postLocation,
+  serverNow,
   updateOrderStatus,
 } from "./api";
 import { cityPreset, nextDemoSpot } from "./cities";
@@ -347,8 +348,8 @@ async function waitForBatch(ctx: Ctx, rider: { id: string; token: string }, orde
       if (mine.length >= orderIds.length) return mine;
       // A single unbatched offer that has been pending for a while means no merge is coming.
       if (mine.length === 1 && !mine[0].batch_id) {
-        const createdAt = new Date(mine[0].created_at ?? Date.now()).getTime();
-        if (Date.now() - createdAt > 1300) return mine;
+        const createdAt = new Date(mine[0].created_at ?? serverNow()).getTime();
+        if (serverNow() - createdAt > 1300) return mine;
       }
     } catch {
       /* transient poll error */

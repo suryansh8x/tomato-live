@@ -128,6 +128,7 @@ try {
   await page.locator(".automation-actions .btn").click();
   await page.waitForFunction(
     () => /DELIVERED\s+[1-9]/i.test(document.querySelector(".shift-stats")?.innerText || ""),
+    undefined,
     { timeout: 35000 },
   );
   const riderStats = (await page.locator(".shift-stats").innerText()).replace(/\s+/g, " ");
@@ -157,6 +158,7 @@ try {
 } catch (error) {
   failures = 1;
   console.error(`\nUI smoke failed: ${error instanceof Error ? error.message : String(error)}`);
+  if (error instanceof Error && error.stack) console.error(error.stack.split("\n").slice(1, 5).join("\n"));
 } finally {
   if (browser) await browser.close().catch(() => {});
   await resetShard().catch(() => {});
