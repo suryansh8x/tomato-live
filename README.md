@@ -8,6 +8,9 @@ A multi-city backend **and** frontend for Tomato's delivery marketplace: idempot
 - **OpenAPI 3 JSON:** <https://tomato-live.ag-precisionforge3dprototyping.workers.dev/openapi.json>
 - **GitHub:** <https://github.com/suryansh8x/tomato-live>
 
+
+> If the live console shows a “temporarily unavailable” / quota notice, the shared demo account has used up its Workers Free daily Durable Objects row allowance (5M rows read / 100k rows written per account). It resets at 00:00 UTC and needs no redeploy. Run `npm run dev` locally to use the whole app immediately.
+
 Deployment flags on the live URL: `ENABLE_EVAL=true`, `OFFER_TIMEOUT_SECONDS=30`, `RIDER_OFFLINE_SECONDS=60`, `ENABLE_SURGE=true`, `SURGE_MAX_MULTIPLIER=3`, `RATE_LIMIT_ENABLED=true`, `DISPATCH_DEBOUNCE_MS=250`, `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, `ADMIN_EMAIL=admin@tomato.local`, `ADMIN_PASSWORD=tomato-admin-demo`.
 
 ---
