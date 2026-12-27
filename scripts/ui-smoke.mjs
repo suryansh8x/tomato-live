@@ -86,8 +86,10 @@ try {
   // 1. Console: empty shard → order journey scenario → live drawer → completed order.
   await page.goto(`${BASE}/?${CITY}`, { waitUntil: "domcontentloaded" });
   await page.waitForSelector(".kpi-row", { timeout: 15000 });
-  await page.waitForSelector(".map-empty strong", { timeout: 15000 });
-  if (!/city is quiet/i.test(await page.locator(".map-empty").innerText())) throw new Error("empty map state missing");
+  await page.waitForFunction(
+    () => /city is quiet/i.test(document.querySelector(".map-empty")?.textContent || ""),
+    { timeout: 15000 },
+  );
   pass("Dispatch console loads an empty shard (auto demo admin sign-in)");
   await shot("01-ops-empty");
 

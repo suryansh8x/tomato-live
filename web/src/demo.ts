@@ -391,6 +391,7 @@ async function scenarioJourney(ctx: Ctx): Promise<void> {
   const kitchen = actors.restaurants[0];
   const customer = actors.customers[0];
   hooks.onRider?.(rider);
+  maybeSeedRiderSession(ctx, rider, 1, spot, "journey");
   ctx.log(`Seeded rider, kitchen and customer in ${preset.label} at ${spot.lat.toFixed(4)}, ${spot.lng.toFixed(4)} · rider capacity 1`, "info");
 
   ctx.step(1);
@@ -444,7 +445,7 @@ async function scenarioJourney(ctx: Ctx): Promise<void> {
   ctx.log(`Picked up from the kitchen · ETA ${etaText(picked.eta_seconds ?? null)} · SSE tracking is now live for the customer`, "info");
   await ctx.wait(320);
   const pings = 9;
-  const finalSpot = await rideAlong(ctx, rider, pickup, dropoff, pings, 600, 0.12);
+  await rideAlong(ctx, rider, pickup, dropoff, pings, 600, 0.12);
   ctx.log(`Rode ${haversineKm(pickup, dropoff).toFixed(1)} km with ${pings} live pings — ETA and distance recomputed on every ping`, "info");
 
   ctx.step(8);
@@ -454,7 +455,6 @@ async function scenarioJourney(ctx: Ctx): Promise<void> {
     "success",
   );
   await ctx.wait(450);
-  maybeSeedRiderSession(ctx, rider, 1, finalSpot, "journey");
   ctx.log("Journey complete — open it in Track, or ask Tomato AI about it.", "success");
 }
 
@@ -470,6 +470,7 @@ async function scenarioSurge(ctx: Ctx): Promise<void> {
   const rider = actors.riders[0];
   const kitchen = actors.restaurants[0];
   hooks.onRider?.(rider);
+  maybeSeedRiderSession(ctx, rider, 1, spot, "surge");
   ctx.log(`Baseline here: ${before.demand_orders} paid orders vs ${before.supply_slots} free slots → ${before.multiplier}× ${before.level}`, "info");
   ctx.log(`Seeded 1 rider (capacity 1), 1 kitchen and ${orderCount} customers`, "info");
 
@@ -544,7 +545,7 @@ async function scenarioSurge(ctx: Ctx): Promise<void> {
   const dropoff = accepted.order.delivery ?? spot;
   await updateOrderStatus(city, rider.token, accepted.order.id, "PICKED_UP");
   await ctx.wait(260);
-  const finalSpot = await rideAlong(ctx, rider, pickup, dropoff, 6, 500, 0.1);
+  await rideAlong(ctx, rider, pickup, dropoff, 6, 500, 0.1);
   await updateOrderStatus(city, rider.token, accepted.order.id, "DELIVERED");
   ctx.log(`Priority order delivered · rider earned ${money(offer.rider_payout)} on a ${money(offer.total ?? 0)} order`, "success");
 
@@ -565,7 +566,6 @@ async function scenarioSurge(ctx: Ctx): Promise<void> {
   } else {
     ctx.log("Admin sign-in unavailable — leaving the remaining orders in the queue", "warn");
   }
-  maybeSeedRiderSession(ctx, rider, 1, finalSpot, "surge");
   ctx.log("Surge scenario complete.", "success");
 }
 
@@ -579,6 +579,7 @@ async function scenarioBatch(ctx: Ctx): Promise<void> {
   const rider = actors.riders[0];
   const kitchen = actors.restaurants[0];
   hooks.onRider?.(rider);
+  maybeSeedRiderSession(ctx, rider, 2, spot, "batch");
   ctx.log("Seeded 1 rider with capacity 2, 1 kitchen and 2 customers", "info");
 
   ctx.step(1);
@@ -670,7 +671,6 @@ async function scenarioBatch(ctx: Ctx): Promise<void> {
     if (i < acceptedOrders.length - 1) await ctx.wait(300);
   }
   await ctx.wait(380);
-  maybeSeedRiderSession(ctx, rider, 2, position, "batch");
   ctx.log(`Batch complete · rider earned ${money(combinedPayout)} across two stops on one route`, "success");
 }
 
