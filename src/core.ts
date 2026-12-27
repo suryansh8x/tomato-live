@@ -69,7 +69,13 @@ const SCHEMA = [
     eta_seconds INTEGER,
     eta_updated_at INTEGER,
     distance_remaining_km REAL,
-    dispatch_rounds INTEGER NOT NULL DEFAULT 0
+    dispatch_rounds INTEGER NOT NULL DEFAULT 0,
+    surge_multiplier REAL NOT NULL DEFAULT 1,
+    surge_fee REAL NOT NULL DEFAULT 0,
+    rider_payout REAL NOT NULL DEFAULT 0,
+    surge_level TEXT NOT NULL DEFAULT 'NORMAL',
+    surge_supply INTEGER NOT NULL DEFAULT 0,
+    surge_demand INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id)`,
   `CREATE INDEX IF NOT EXISTS idx_orders_restaurant ON orders(restaurant_id)`,
@@ -97,6 +103,10 @@ const SCHEMA = [
     batch_id TEXT,
     batch_size INTEGER NOT NULL DEFAULT 1,
     route_sequence INTEGER NOT NULL DEFAULT 1,
+    surge_multiplier REAL NOT NULL DEFAULT 1,
+    base_payout REAL NOT NULL DEFAULT 0,
+    rider_payout REAL NOT NULL DEFAULT 0,
+    surge_bonus REAL NOT NULL DEFAULT 0,
     UNIQUE (order_id, rider_id)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_offers_order ON offers(order_id, status)`,
@@ -108,6 +118,7 @@ const SCHEMA = [
     order_id TEXT NOT NULL,
     available_at INTEGER NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
+    priority REAL NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL,
     UNIQUE (type, order_id)
   )`,
@@ -122,6 +133,12 @@ const SCHEMA = [
     outcome TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_payments_order ON payments(order_id)`,
+  `CREATE TABLE IF NOT EXISTS rate_limits (
+    key TEXT PRIMARY KEY,
+    window_start INTEGER NOT NULL,
+    count INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_rate_limits_window ON rate_limits(window_start)`,
 ];
 
 /**
@@ -143,6 +160,38 @@ export class TomatoCore {
 
   private migrate() {
     for (const statement of SCHEMA) this.ctx.storage.sql.exec(statement);
+    // Forward-compatible additive migrations for Durable Objects created before v1.1.
+    for (const [column, definition] of [
+      ["surge_multiplier", "REAL NOT NULL DEFAULT 1"],
+      ["surge_fee", "REAL NOT NULL DEFAULT 0"],
+      ["rider_payout", "REAL NOT NULL DEFAULT 0"],
+      ["surge_level", "TEXT NOT NULL DEFAULT 'NORMAL'"],
+      ["surge_supply", "INTEGER NOT NULL DEFAULT 0"],
+      ["surge_demand", "INTEGER NOT NULL DEFAULT 0"],
+    ] as const) {
+      this.ensureColumn("orders", column, definition);
+    }
+    for (const [column, definition] of [
+      ["surge_multiplier", "REAL NOT NULL DEFAULT 1"],
+      ["base_payout", "REAL NOT NULL DEFAULT 0"],
+      ["rider_payout", "REAL NOT NULL DEFAULT 0"],
+      ["surge_bonus", "REAL NOT NULL DEFAULT 0"],
+    ] as const) {
+      this.ensureColumn("offers", column, definition);
+    }
+    this.ensureColumn("jobs", "priority", "REAL NOT NULL DEFAULT 1");
+    try {
+      this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_jobs_priority ON jobs(priority, available_at)`);
+    } catch {
+      /* index is an optimization; ignore if an old table layout rejects it */
+    }
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const columns = this.ctx.storage.sql.exec(`PRAGMA table_info(${table})`).toArray() as unknown as Array<{ name: string }>;
+    if (!columns.some((c) => c.name === column)) {
+      this.ctx.storage.sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
   }
 
   all<T>(query: string, ...bindings: unknown[]): T[] {
@@ -253,7 +302,7 @@ export class TomatoCore {
   resetAll(): void {
     this.hub.closeAll();
     this.tx(() => {
-      for (const table of ["restaurants", "customers", "riders", "rider_locations", "orders", "idempotency", "offers", "jobs", "payments"]) {
+      for (const table of ["restaurants", "customers", "riders", "rider_locations", "orders", "idempotency", "offers", "jobs", "payments", "rate_limits"]) {
         this.ctx.storage.sql.exec(`DELETE FROM ${table}`);
       }
     });

@@ -16,6 +16,11 @@ export interface Env {
   DISPATCH_GRACE_SECONDS?: string;
   MAX_DISPATCH_RETRIES?: string;
   WEBHOOK_TOLERANCE_SECONDS?: string;
+  ENABLE_SURGE?: string;
+  SURGE_MAX_MULTIPLIER?: string;
+  SURGE_WINDOW_SECONDS?: string;
+  RATE_LIMIT_ENABLED?: string;
+  DISPATCH_DEBOUNCE_MS?: string;
 }
 
 export interface Config {
@@ -35,6 +40,11 @@ export interface Config {
   dispatchGraceSeconds: number;
   maxDispatchRetries: number;
   webhookToleranceSeconds: number;
+  enableSurge: boolean;
+  surgeMaxMultiplier: number;
+  surgeWindowSeconds: number;
+  rateLimitEnabled: boolean;
+  dispatchDebounceMs: number;
 }
 
 export const DEFAULT_NEAR = { lat: 12.9716, lng: 77.5946 };
@@ -64,5 +74,10 @@ export function getConfig(env: Env): Config {
     dispatchGraceSeconds: Math.max(1, num(env.DISPATCH_GRACE_SECONDS, 120)),
     maxDispatchRetries: Math.max(0, num(env.MAX_DISPATCH_RETRIES, 20)),
     webhookToleranceSeconds: Math.max(1, num(env.WEBHOOK_TOLERANCE_SECONDS, 300)),
+    enableSurge: (env.ENABLE_SURGE || "true").toLowerCase() !== "false",
+    surgeMaxMultiplier: Math.max(1, num(env.SURGE_MAX_MULTIPLIER, 3)),
+    surgeWindowSeconds: Math.max(60, num(env.SURGE_WINDOW_SECONDS, 1800)),
+    rateLimitEnabled: (env.RATE_LIMIT_ENABLED || "true").toLowerCase() !== "false",
+    dispatchDebounceMs: Math.max(0, Math.min(2000, num(env.DISPATCH_DEBOUNCE_MS, 250))),
   };
 }

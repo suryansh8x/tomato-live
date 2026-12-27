@@ -275,6 +275,8 @@ test("docs, health, error format and eval validation", async () => {
     "/api/payments/webhook",
     "/api/eval/actors",
     "/api/support/ask",
+    "/api/surge",
+    "/api/cities/{city}/summary",
   ]) {
     assert.ok(spec.json.paths[p], `OpenAPI missing ${p}`);
   }
@@ -912,6 +914,211 @@ test("batching two READY orders from one restaurant on one rider route", async (
   assert.equal(active, 1);
 });
 
+test("surge-aware assignment: live quotes, payout priority and surge pay on offers", async () => {
+  const actors = await resetAndActors({ riders: 1, restaurants: 1, customers: 1, rider_capacity: 1 });
+  const customer = actors.customers[0];
+  const restaurant = actors.restaurants[0];
+  const rider = actors.riders[0];
+
+  // No demand yet → normal multiplier, 1 free slot; quote a total of 200 for a 40 base payout.
+  const initial = await api(`/api/surge?lat=${NEAR.lat}&lng=${NEAR.lng}&total=200`);
+  assert.equal(initial.status, 200, initial.text);
+  assert.equal(initial.json.enabled, true);
+  assert.equal(initial.json.multiplier, 1);
+  assert.equal(initial.json.level, "NORMAL");
+  assert.equal(initial.json.demand_orders, 0);
+  assert.equal(initial.json.supply_slots, 1);
+  assert.equal(initial.json.rider_payout, 40);
+  assert.equal(initial.json.fee, 0);
+  assert.match(initial.headers.get("x-ratelimit-limit") || "", /^\d+$/);
+  assert.equal(initial.headers.get("x-ratelimit-bucket"), "surge_read");
+
+  async function prepOrder(total, suffix) {
+    const created = await createOrder(customer.token, restaurant.id, { total }, `surge-${suffix}-${Date.now()}`);
+    assert.equal(created.status, 201, created.text);
+    assert.equal(created.json.total, total, "surge must never rewrite the base total");
+    const paid = await payOrder(created.json.id, total);
+    assert.equal(paid.res.status, 200, paid.res.text);
+    const accepted = await api(`/api/orders/${created.json.id}/status`, { method: "POST", token: restaurant.token, body: { status: "ACCEPTED" } });
+    assert.equal(accepted.status, 200, accepted.text);
+    return created.json.id;
+  }
+  const lowId = await prepOrder(10, "low");
+  const highId = await prepOrder(200, "high");
+
+  // Two paid unassigned orders (10 and 200) compete for one free rider slot: 2.0 ratio → 1.25x.
+  const live = await api(`/api/surge?lat=${NEAR.lat}&lng=${NEAR.lng}&total=200`);
+  assert.equal(live.status, 200, live.text);
+  assert.equal(live.json.demand_orders, 2);
+  assert.equal(live.json.supply_slots, 1);
+  assert.equal(live.json.ratio, 2);
+  assert.equal(live.json.multiplier, 1.25);
+  assert.equal(live.json.level, "ELEVATED");
+  assert.equal(live.json.fee, 50);
+  assert.equal(live.json.total_with_surge, 250);
+  assert.equal(live.json.base_rider_payout, 40);
+  assert.equal(live.json.rider_payout, 50);
+  assert.equal(live.json.surge_bonus, 10);
+
+  // Both READY together. High payout (200) must be offered before low payout (10) despite the tie.
+  const [lowReady, highReady] = await Promise.all([
+    api(`/api/orders/${lowId}/status`, { method: "POST", token: restaurant.token, body: { status: "READY" } }),
+    api(`/api/orders/${highId}/status`, { method: "POST", token: restaurant.token, body: { status: "READY" } }),
+  ]);
+  assert.equal(lowReady.status, 200, lowReady.text);
+  assert.equal(highReady.status, 200, highReady.text);
+  assert.equal(highReady.json.total, 200);
+  assert.equal(lowReady.json.total, 10);
+  assert.equal(highReady.json.surge.multiplier, 1.25);
+  assert.equal(highReady.json.surge.rider_payout, 50);
+  assert.equal(lowReady.json.surge.rider_payout, 2.5);
+
+  const offers = await poll(() => riderOffers(rider), (list) => list.length > 0, { label: "surge-prioritized offer" });
+  const firstOffer = offers[0];
+  assert.equal(firstOffer.order_id, highId, "higher surge-adjusted payout order must win the scarce rider first");
+  assert.equal(firstOffer.order_status, "READY");
+  assert.equal(firstOffer.surge_multiplier, 1.25);
+  assert.equal(firstOffer.surge_level, "ELEVATED");
+  assert.equal(firstOffer.base_payout, 40);
+  assert.equal(firstOffer.rider_payout, 50);
+  assert.equal(firstOffer.surge_bonus, 10);
+  await sleep(350);
+  const stillOnlyHigh = await riderOffers(rider);
+  assert.ok(stillOnlyHigh.every((o) => o.order_id === highId));
+  const lowWaiting = (await api(`/api/orders/${lowId}`, { token: customer.token })).json;
+  assert.equal(lowWaiting.rider_id, null);
+  assert.equal(lowWaiting.status, "READY");
+
+  const accepted = await api(`/api/riders/${rider.id}/offers/${firstOffer.offer_id}/accept`, { method: "POST", token: rider.token });
+  assert.equal(accepted.status, 200, accepted.text);
+  assert.equal(accepted.json.order.id, highId);
+  assert.equal(accepted.json.order.surge_multiplier, 1.25);
+  assert.equal(accepted.json.order.surge_fee, 50);
+  assert.equal(accepted.json.order.total_with_surge, 250);
+  assert.equal(accepted.json.order.rider_payout, 50);
+
+  // Deliver the high order; capacity frees and the waiting low order is offered at normal 1.0x surge.
+  assert.equal((await api(`/api/orders/${highId}/status`, { method: "POST", token: rider.token, body: { status: "PICKED_UP" } })).status, 200);
+  assert.equal((await api(`/api/orders/${highId}/status`, { method: "POST", token: rider.token, body: { status: "DELIVERED" } })).status, 200);
+  const nextOffers = await poll(() => riderOffers(rider), (list) => list.some((o) => o.order_id === lowId), { timeout: 9000, label: "low order after capacity frees" });
+  const lowOffer = nextOffers.find((o) => o.order_id === lowId);
+  assert.equal(lowOffer.surge_multiplier, 1);
+  assert.equal(lowOffer.surge_level, "NORMAL");
+  assert.equal(lowOffer.base_payout, 2);
+  assert.equal(lowOffer.rider_payout, 2);
+  assert.equal(lowOffer.surge_bonus, 0);
+  const lowAccepted = await api(`/api/riders/${rider.id}/offers/${lowOffer.offer_id}/accept`, { method: "POST", token: rider.token });
+  assert.equal(lowAccepted.status, 200, lowAccepted.text);
+  assert.equal(lowAccepted.json.order.total, 10);
+  assert.equal(lowAccepted.json.order.rider_payout, 2);
+
+  // Bad coordinates are rejected consistently.
+  assert.equal((await api("/api/surge?lat=91&lng=0")).status, 400);
+  assert.equal((await api("/api/surge?lat=12&lng=0&radius_km=0")).status, 400);
+  assert.equal((await api("/api/surge?lat=12&lng=0&total=-1")).status, 400);
+});
+
+test("multi-city shards are isolated and city summaries route directly", async () => {
+  const cityA = "blr-test";
+  const cityB = "del-test";
+  const nearA = { lat: 12.9716, lng: 77.5946 };
+  const nearB = { lat: 28.6139, lng: 77.209 };
+  const inCity = (city) => ({ "X-City-Id": city });
+
+  for (const city of [cityA, cityB]) {
+    const reset = await api("/api/eval/reset", { method: "POST", headers: inCity(city) });
+    assert.equal(reset.status, 200, reset.text);
+  }
+  const evalA = await api("/api/eval/actors", { method: "POST", headers: inCity(cityA), body: { riders: 1, restaurants: 1, customers: 1, near: nearA, rider_capacity: 1 } });
+  const evalB = await api("/api/eval/actors", { method: "POST", headers: inCity(cityB), body: { riders: 1, restaurants: 1, customers: 1, near: nearB, rider_capacity: 1 } });
+  assert.equal(evalA.status, 200, evalA.text);
+  assert.equal(evalB.status, 200, evalB.text);
+  assert.equal(evalA.headers.get("x-city-id"), cityA);
+  assert.equal(evalB.headers.get("x-city-id"), cityB);
+  const a = evalA.json;
+  const b = evalB.json;
+
+  async function cityReadyOrder(city, actors, total, key) {
+    const headers = inCity(city);
+    const created = await api("/api/orders", { method: "POST", token: actors.customers[0].token, headers: { ...headers, "Idempotency-Key": key }, body: { restaurant_id: actors.restaurants[0].id, total } });
+    assert.equal(created.status, 201, created.text);
+    const event = { id: `evt_${city}_${Date.now()}`, type: "payment.succeeded", data: { order_id: created.json.id, amount: total } };
+    const signed = signWebhook(event);
+    const paid = await api("/api/payments/webhook", { method: "POST", headers: { ...headers, "X-Signature": signed.header, "Content-Type": "application/json" }, rawBody: signed.rawBody });
+    assert.equal(paid.status, 200, paid.text);
+    for (const status of ["ACCEPTED", "READY"]) {
+      const res = await api(`/api/orders/${created.json.id}/status`, { method: "POST", token: actors.restaurants[0].token, headers, body: { status } });
+      assert.equal(res.status, 200, res.text);
+    }
+    return created.json.id;
+  }
+  const orderA = await cityReadyOrder(cityA, a, 21, `city-a-${Date.now()}`);
+  const orderB = await cityReadyOrder(cityB, b, 22, `city-b-${Date.now()}`);
+
+  const offerA = await poll(
+    async () => (await api(`/api/riders/${a.riders[0].id}/offers`, { token: a.riders[0].token, headers: inCity(cityA) })).json.offers,
+    (list) => list.some((o) => o.order_id === orderA),
+    { label: "city A offer" },
+  );
+  const offerB = await poll(
+    async () => (await api(`/api/riders/${b.riders[0].id}/offers`, { token: b.riders[0].token, headers: inCity(cityB) })).json.offers,
+    (list) => list.some((o) => o.order_id === orderB),
+    { label: "city B offer" },
+  );
+  assert.ok(offerA.every((o) => o.order_id === orderA));
+  assert.ok(offerB.every((o) => o.order_id === orderB));
+  assert.ok(!offerA.some((o) => o.order_id === orderB));
+  assert.ok(!offerB.some((o) => o.order_id === orderA));
+
+  // Actor IDs only exist in their own city: same token + order id in the wrong city is a 404, not cross-city access.
+  const wrongCityOrder = await api(`/api/orders/${orderA}`, { token: a.customers[0].token, headers: inCity(cityB) });
+  assert.equal(wrongCityOrder.status, 404);
+  const rightCityOrder = await api(`/api/orders/${orderA}`, { token: a.customers[0].token, headers: inCity(cityA) });
+  assert.equal(rightCityOrder.status, 200);
+  assert.equal(rightCityOrder.headers.get("x-city-id"), cityA);
+
+  // Direct city summary route bypasses the default city selection.
+  const summaryA = await api(`/api/cities/${cityA}/summary`);
+  const summaryB = await api(`/api/cities/${cityB}/summary`);
+  assert.equal(summaryA.status, 200, summaryA.text);
+  assert.equal(summaryB.status, 200, summaryB.text);
+  assert.equal(summaryA.headers.get("x-city-id"), cityA);
+  assert.equal(summaryA.json.city_id, cityA);
+  assert.equal(summaryB.json.city_id, cityB);
+  assert.equal(summaryA.json.orders.total, 1);
+  assert.equal(summaryB.json.orders.total, 1);
+  assert.equal(summaryA.json.riders.total, 1);
+  assert.equal(summaryB.json.riders.total, 1);
+  assert.equal(summaryA.json.features.surge_enabled, true);
+  assert.equal(summaryA.json.features.rate_limit_enabled, true);
+
+  // Query-parameter city selection also works (useful for EventSource URLs).
+  const summaryViaQuery = await api(`/api/city/summary?city=${cityB}`);
+  assert.equal(summaryViaQuery.status, 200, summaryViaQuery.text);
+  assert.equal(summaryViaQuery.json.city_id, cityB);
+  const surgeB = await api(`/api/surge?city=${cityB}&lat=${nearB.lat}&lng=${nearB.lng}`);
+  assert.equal(surgeB.status, 200, surgeB.text);
+  assert.equal(surgeB.json.demand_orders, 1);
+
+  // Accepting in A must not change B.
+  const acceptedA = await api(`/api/riders/${a.riders[0].id}/offers/${offerA.find((o) => o.order_id === orderA).offer_id}/accept`, { method: "POST", token: a.riders[0].token, headers: inCity(cityA) });
+  assert.equal(acceptedA.status, 200, acceptedA.text);
+  assert.equal((await api(`/api/orders/${orderA}`, { token: a.customers[0].token, headers: inCity(cityA) })).json.rider_id, a.riders[0].id);
+  assert.equal((await api(`/api/orders/${orderB}`, { token: b.customers[0].token, headers: inCity(cityB) })).json.rider_id, null);
+
+  // Invalid city ids fail closed with the standard error shape.
+  const badPathCity = await api("/api/cities/Bad%20City/summary");
+  assert.equal(badPathCity.status, 400);
+  assert.equal(badPathCity.json.code, "INVALID_CITY_ID");
+  const badHeaderCity = await api("/api/orders", { headers: { "X-City-Id": "Bad City" } });
+  assert.equal(badHeaderCity.status, 400);
+  assert.equal(badHeaderCity.json.code, "INVALID_CITY_ID");
+
+  for (const city of [cityA, cityB]) {
+    assert.equal((await api("/api/eval/reset", { method: "POST", headers: inCity(city) })).status, 200);
+  }
+});
+
 test("AI support answers only from real order data and ops can classify delays", async () => {
   const actors = await resetAndActors({ riders: 0, restaurants: 1, customers: 2, rider_capacity: 2 });
   const customer = actors.customers[0];
@@ -1070,6 +1277,31 @@ test("dispatch races: 12 concurrent orders, 5 riders capacity 1, zero double ass
   }
   assert.equal(assignedTo.size, orderIds.length);
   assert.equal(delivered, orderIds.length);
+});
+
+test("rate limiting returns 429 with Retry-After and X-RateLimit headers on login bucket", async () => {
+  // resetAll clears rate_limits, so this scenario starts with an empty login window.
+  await resetAndActors({ riders: 0, restaurants: 0, customers: 0 });
+  for (let i = 1; i <= 60; i++) {
+    const res = await api("/api/auth/login", { method: "POST", body: { email: ADMIN_EMAIL, password: "wrong-password" } });
+    assert.equal(res.status, 401, `attempt ${i} should still reach the login handler: ${res.text}`);
+    assert.equal(res.headers.get("x-ratelimit-limit"), "60");
+    assert.equal(res.headers.get("x-ratelimit-bucket"), "login");
+    assert.equal(res.headers.get("x-ratelimit-remaining"), String(60 - i));
+  }
+  const limited = await api("/api/auth/login", { method: "POST", body: { email: ADMIN_EMAIL, password: "wrong-password" } });
+  assert.equal(limited.status, 429, limited.text);
+  assert.equal(limited.json.code, "RATE_LIMITED");
+  assert.equal(limited.json.error.code, "RATE_LIMITED");
+  assert.equal(limited.json.error.details.bucket, "login");
+  assert.ok(Number(limited.headers.get("retry-after")) >= 1 && Number(limited.headers.get("retry-after")) <= 60);
+  assert.equal(limited.headers.get("x-ratelimit-limit"), "60");
+  assert.equal(limited.headers.get("x-ratelimit-remaining"), "0");
+  assert.equal(limited.headers.get("x-ratelimit-bucket"), "login");
+  assert.ok(Number(limited.headers.get("x-ratelimit-reset")) > Math.floor(Date.now() / 1000));
+  // Even the correct admin password is rejected while the IP is over the login bucket limit.
+  const blockedValid = await api("/api/auth/login", { method: "POST", body: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD } });
+  assert.equal(blockedValid.status, 429);
 });
 
 // ---------------------------------------------------------------------------

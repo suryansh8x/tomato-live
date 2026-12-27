@@ -18,9 +18,9 @@ export function openapiDocument(_env: Env, url: URL) {
     openapi: "3.0.3",
     info: {
       title: "Tomato Live API",
-      version: "1.0.0",
+      version: "1.1.0",
       description:
-        "Order dispatch and live tracking backend. Idempotent order placement, payment-gated state machine, geo-indexed rider locations, queue-driven nearest-rider dispatch with 30s offers, SSE/WebSocket tracking with live ETA, signed payment webhook, grounded tool-calling support and ops delay classification.\n\n**Errors** always use `{ \"error\": { \"code\", \"message\", \"details?\" }, \"code\", \"message\" }`.\n\n**Auth** uses HS256 JWTs (`Authorization: Bearer <token>`). Eval tokens come from `POST /api/eval/actors`; admin tokens from `POST /api/auth/login`. The tracking endpoint also accepts `?token=<jwt>` for `EventSource`.",
+        "Multi-city order dispatch and live tracking backend. Idempotent order placement, payment-gated state machine, geo-indexed rider locations, queue-driven nearest-rider dispatch with 30s offers, surge-aware priority and payouts, 2-order route batching, SSE/WebSocket tracking with live ETA, signed payment webhook, rate limiting, grounded tool-calling support and ops delay classification.\n\n**Errors** always use `{ \"error\": { \"code\", \"message\", \"details?\" }, \"code\", \"message\" }`. HTTP 429 `RATE_LIMITED` includes `Retry-After` and `X-RateLimit-*` headers.\n\n**Auth** uses HS256 JWTs (`Authorization: Bearer <token>`). Eval tokens come from `POST /api/eval/actors`; admin tokens from `POST /api/auth/login`. The tracking endpoint also accepts `?token=<jwt>` for `EventSource`.\n\n**Multi-city routing:** every city is a separate Durable Object shard. Select one with header `X-City-Id: <city>` or query `?city=<city>` (1-32 chars `a-z0-9_-`); omitting it uses `CITY_ID` (default `default`). Responses echo `X-City-Id`; `GET /api/cities/{city}/summary` routes to that city directly.\n\n**Rate limits:** per-actor or per-IP fixed 60s windows (for example login 60/min/IP, location pings 120/min/rider, offer polling 600/min/rider, order creation 1000/min/customer, webhook 3000/min/IP, support 60/min).",
     },
     servers: [{ url: url.origin }],
     tags: [
@@ -31,6 +31,8 @@ export function openapiDocument(_env: Env, url: URL) {
       { name: "Payments" },
       { name: "Support" },
       { name: "Ops" },
+      { name: "Pricing" },
+      { name: "Cities" },
     ],
     components: {
       securitySchemes: {
@@ -128,7 +130,26 @@ export function openapiDocument(_env: Env, url: URL) {
           properties: {
             id: { type: "string", example: "ord_1a2b3c4d5e6f7a8b9c0d" },
             status: { type: "string", enum: ["PLACED", "ACCEPTED", "READY", "PICKED_UP", "DELIVERED", "CANCELLED"] },
-            total: { type: "number", example: 24.5 },
+            total: { type: "number", example: 24.5, description: "Base order total as supplied/computed; never modified by surge." },
+            surge_multiplier: { type: "number", example: 1.25 },
+            surge_level: { type: "string", enum: ["NORMAL", "ELEVATED", "HIGH", "EXTREME"] },
+            surge_fee: { type: "number", example: 6.13, description: "Informational surge fee = total * (multiplier - 1)." },
+            total_with_surge: { type: "number", example: 30.63 },
+            rider_payout: { type: "number", example: 6.25, description: "Surge-adjusted rider payout locked into the latest offer." },
+            surge: {
+              type: "object",
+              properties: {
+                multiplier: { type: "number" },
+                level: { type: "string" },
+                fee: { type: "number" },
+                total_with_surge: { type: "number" },
+                base_rider_payout: { type: "number" },
+                rider_payout: { type: "number" },
+                surge_bonus: { type: "number" },
+                supply_slots: { type: "integer" },
+                demand_orders: { type: "integer" },
+              },
+            },
             currency: { type: "string", example: "USD" },
             payment_status: { type: "string", enum: ["PENDING", "SUCCEEDED"] },
             paid: { type: "boolean" },
@@ -200,6 +221,11 @@ export function openapiDocument(_env: Env, url: URL) {
             batch_size: { type: "integer" },
             route_sequence: { type: "integer" },
             total: { type: "number", nullable: true },
+            surge_multiplier: { type: "number", example: 1.25 },
+            surge_level: { type: "string", example: "ELEVATED" },
+            base_payout: { type: "number", example: 5 },
+            rider_payout: { type: "number", example: 6.25 },
+            surge_bonus: { type: "number", example: 1.25 },
             restaurant_id: { type: "string", nullable: true },
             order_status: { type: "string", nullable: true },
           },
@@ -608,9 +634,38 @@ export function openapiDocument(_env: Env, url: URL) {
       "/api/dispatch/stats": {
         get: {
           tags: ["Ops"],
-          summary: "Admin: order/offer/queue/rider/tracking counters",
+          summary: "Admin: city, order/offer/queue/rider/tracking counters, feature flags",
           security: bearer,
-          responses: { "200": jsonOk("Stats", { type: "object", additionalProperties: true }), "403": jsonError("Admin only") },
+          responses: { "200": jsonOk("Stats", { type: "object", additionalProperties: true }), "403": jsonError("Admin only"), "429": jsonError("RATE_LIMITED") },
+        },
+      },
+      "/api/surge": {
+        get: {
+          tags: ["Pricing"],
+          summary: "Live surge multiplier for an area (demand / free rider capacity)",
+          description: "Demand counts paid, unassigned PLACED/ACCEPTED/READY orders created within the surge window whose restaurant lies inside the radius; supply sums free rider slots (online riders with capacity minus active and pending offers) inside the radius. Optional `total` adds the fee and surge-adjusted rider payout quote. Public pricing endpoint.",
+          parameters: [
+            { name: "lat", in: "query", schema: { type: "number", minimum: -90, maximum: 90 }, description: "Center latitude; both lat and lng are required together. Defaults to the city center." },
+            { name: "lng", in: "query", schema: { type: "number", minimum: -180, maximum: 180 } },
+            { name: "radius_km", in: "query", schema: { type: "number", minimum: 0.1, maximum: 50, default: 10 } },
+            { name: "total", in: "query", schema: { type: "number", minimum: 0 }, description: "Optional order total for a fee/payout quote." },
+          ],
+          responses: {
+            "200": jsonOk("Surge quote", { type: "object", properties: { zone: { type: "string" }, multiplier: { type: "number" }, level: { type: "string" }, demand_orders: { type: "integer" }, supply_slots: { type: "integer" }, ratio: { type: "number", nullable: true }, fee: { type: "number" }, rider_payout: { type: "number" } } }),
+            "400": jsonError("Invalid lat/lng/radius_km/total"),
+            "429": jsonError("RATE_LIMITED"),
+          },
+        },
+      },
+      "/api/cities/{city}/summary": {
+        get: {
+          tags: ["Cities"],
+          summary: "Aggregate health/counters for one city shard (routed directly to that city's Durable Object)",
+          parameters: [{ name: "city", in: "path", required: true, schema: { type: "string", pattern: "^[a-z0-9][a-z0-9_-]{0,31}$" } }],
+          responses: {
+            "200": jsonOk("City summary", { type: "object", properties: { city_id: { type: "string" }, orders: { type: "object" }, riders: { type: "object" }, offers: { type: "object" }, queue: { type: "object" }, tracking_connections: { type: "object" }, features: { type: "object" } } }),
+            "400": jsonError("INVALID_CITY_ID"),
+          },
         },
       },
     },

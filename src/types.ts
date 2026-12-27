@@ -32,6 +32,12 @@ export interface OrderRow {
   eta_updated_at: number | null;
   distance_remaining_km: number | null;
   dispatch_rounds: number;
+  surge_multiplier: number;
+  surge_fee: number;
+  rider_payout: number;
+  surge_level: string;
+  surge_supply: number;
+  surge_demand: number;
 }
 
 export interface RiderRow {
@@ -77,6 +83,10 @@ export interface OfferRow {
   batch_id: string | null;
   batch_size: number;
   route_sequence: number;
+  surge_multiplier: number;
+  base_payout: number;
+  rider_payout: number;
+  surge_bonus: number;
 }
 
 export interface JobRow {
@@ -85,6 +95,7 @@ export interface JobRow {
   order_id: string;
   available_at: number;
   attempts: number;
+  priority: number;
   created_at: number;
 }
 

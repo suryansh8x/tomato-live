@@ -23,6 +23,11 @@
     "ACCEPT_SLA_SECONDS": "120",
     "DISPATCH_GRACE_SECONDS": "120",
     "MAX_DISPATCH_RETRIES": "20",
-    "ADMIN_EMAIL": "admin@tomato.local"
+    "ADMIN_EMAIL": "admin@tomato.local",
+    "ENABLE_SURGE": "true",
+    "SURGE_MAX_MULTIPLIER": "3",
+    "SURGE_WINDOW_SECONDS": "1800",
+    "RATE_LIMIT_ENABLED": "true",
+    "DISPATCH_DEBOUNCE_MS": "250"
   }
 }

@@ -1,86 +1,14 @@
 import type { TomatoCore } from "../core";
 import { getConfig } from "../env";
-import { geohash5Cover, haversineKm, type LatLng } from "../lib/geo";
 import { newId } from "../lib/ids";
+import { nearestOnlineRiders } from "./candidates";
 import { buildTrackingEvent, getOrderRow, getRestaurantRow, type Json } from "./orders";
 import { enqueueDispatch, enqueueWaitingOrders, retryDelayMs } from "./queue";
-import type { CandidateRider, JobRow, OfferRow, OrderRow } from "../types";
+import { baseRiderPayout, computeSurge, quoteFromBase } from "./surge";
+import type { JobRow, OfferRow, OrderRow } from "../types";
 
-interface CandidateSqlRow {
-  seq: number;
-  rider_id: string;
-  capacity: number;
-  lat: number;
-  lng: number;
-  last_seen: number;
-  active_count: number;
-  pending_count: number;
-}
-
-export interface CandidateOptions {
-  requireCapacity?: boolean;
-  excludeOrderId?: string;
-  limit?: number;
-}
-
-/**
- * Nearest online riders within radius. Location filtering uses the indexed geohash-5 cell
- * column, then exact haversine distance and radius; capacity is computed from live rows.
- */
-export function nearestOnlineRiders(
-  core: TomatoCore,
-  center: LatLng,
-  radiusKm: number,
-  now: number,
-  options: CandidateOptions = {},
-): CandidateRider[] {
-  const cfg = getConfig(core.env);
-  const requireCapacity = options.requireCapacity ?? true;
-  const limit = options.limit ?? 20;
-  const onlineSince = now - cfg.riderOfflineMs;
-  const cells = geohash5Cover(center, radiusKm);
-  const bindings: unknown[] = [now, onlineSince];
-  let geoClause = "";
-  if (cells.length > 0) {
-    geoClause = ` AND l.geo_cell IN (${cells.map(() => "?").join(",")})`;
-    bindings.push(...cells);
-  }
-  if (options.excludeOrderId) {
-    geoClause += ` AND NOT EXISTS (SELECT 1 FROM offers x WHERE x.order_id = ? AND x.rider_id = r.id)`;
-    bindings.push(options.excludeOrderId);
-  }
-  const rows = core.all<CandidateSqlRow>(
-    `SELECT r.rowid AS seq, r.id AS rider_id, r.capacity, l.lat, l.lng, l.last_seen,
-       (SELECT COUNT(*) FROM orders o WHERE o.rider_id = r.id AND o.status IN ('READY', 'PICKED_UP')) AS active_count,
-       (SELECT COUNT(*) FROM offers f WHERE f.rider_id = r.id AND f.status = 'PENDING' AND f.expires_at > ?) AS pending_count
-     FROM riders r JOIN rider_locations l ON l.rider_id = r.id
-     WHERE l.last_seen >= ? ${geoClause}`,
-    ...bindings,
-  );
-
-  const candidates: CandidateRider[] = [];
-  for (const row of rows) {
-    const free = row.capacity - row.active_count - row.pending_count;
-    if (requireCapacity && free <= 0) continue;
-    const distance = haversineKm(center, { lat: row.lat, lng: row.lng });
-    if (distance > radiusKm + 1e-9) continue;
-    candidates.push({
-      seq: row.seq,
-      rider_id: row.rider_id,
-      capacity: row.capacity,
-      lat: row.lat,
-      lng: row.lng,
-      last_seen: row.last_seen,
-      distance_km: distance,
-      active_count: row.active_count,
-      pending_count: row.pending_count,
-      free_slots: free,
-    });
-  }
-  // Equal distances are broken by insertion order (rowid), so eval actors.rider[0] wins a tie.
-  candidates.sort((a, b) => a.distance_km - b.distance_km || a.seq - b.seq || a.rider_id.localeCompare(b.rider_id));
-  return candidates.slice(0, limit);
-}
+export { nearestOnlineRiders } from "./candidates";
+export type { CandidateOptions } from "./candidates";
 
 /**
  * Marks elapsed offers EXPIRED and queues the next dispatch for affected READY orders.
@@ -115,7 +43,9 @@ export interface DispatchResult {
 
 /**
  * The dispatch worker body: chooses the nearest eligible rider and creates either one offer
- * or a two-order batch offer. Runs only from Durable Object alarms, never from an HTTP handler.
+ * or a two-order batch offer. Surge is recomputed at offer time, written to the order and
+ * offer, and the rider payout (including surge bonus) is locked on the offer. Runs only
+ * from Durable Object alarms, never from an HTTP request.
  */
 export function dispatchOrder(core: TomatoCore, orderId: string, attempts: number, now = Date.now()): DispatchResult {
   const cfg = getConfig(core.env);
@@ -148,7 +78,8 @@ export function dispatchOrder(core: TomatoCore, orderId: string, attempts: numbe
       const nextAttempt = attempts + 1;
       if (nextAttempt <= cfg.maxDispatchRetries) {
         const retryAt = now + retryDelayMs(nextAttempt);
-        enqueueDispatch(core, orderId, retryAt, nextAttempt, now);
+        const retryQuote = quoteFromBase(computeSurge(core, restaurantPoint, radiusKm, now), order.total);
+        enqueueDispatch(core, orderId, retryAt, nextAttempt, now, retryQuote.priority);
         return { action: "no_candidate", retry_at: retryAt };
       }
       return { action: "retries_exhausted" };
@@ -202,6 +133,7 @@ export function dispatchOrder(core: TomatoCore, orderId: string, attempts: numbe
     const batchSize = mergeIntoExisting ? 2 : ordersToOffer.length;
     const batchId = batchSize > 1 ? newId("batch") : null;
     const offers: Array<{ offer_id: string; order_id: string; expires_at: number }> = [];
+    const surgeBase = computeSurge(core, restaurantPoint, radiusKm, now);
 
     if (mergeIntoExisting && batchId) {
       core.exec(
@@ -214,9 +146,22 @@ export function dispatchOrder(core: TomatoCore, orderId: string, attempts: numbe
     ordersToOffer.forEach((entry, index) => {
       const offerId = newId("offer");
       const sequence = mergeIntoExisting ? 2 : index + 1;
+      const quote = quoteFromBase(surgeBase, entry.order.total);
       core.exec(
-        `INSERT INTO offers (id, order_id, rider_id, status, distance_km, created_at, expires_at, batch_id, batch_size, route_sequence)
-         VALUES (?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?)`,
+        `UPDATE orders SET surge_multiplier = ?, surge_fee = ?, rider_payout = ?, surge_level = ?, surge_supply = ?, surge_demand = ? WHERE id = ?`,
+        quote.multiplier,
+        quote.fee,
+        quote.rider_payout,
+        quote.level,
+        quote.supply_slots,
+        quote.demand_orders,
+        entry.order.id,
+      );
+      core.exec(
+        `INSERT INTO offers (
+           id, order_id, rider_id, status, distance_km, created_at, expires_at, batch_id, batch_size, route_sequence,
+           surge_multiplier, base_payout, rider_payout, surge_bonus
+         ) VALUES (?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         offerId,
         entry.order.id,
         nearest.rider_id,
@@ -226,6 +171,10 @@ export function dispatchOrder(core: TomatoCore, orderId: string, attempts: numbe
         batchId,
         batchSize,
         sequence,
+        quote.multiplier,
+        quote.base_rider_payout,
+        quote.rider_payout,
+        quote.surge_bonus,
       );
       offers.push({ offer_id: offerId, order_id: entry.order.id, expires_at: expiresAt });
     });
@@ -234,7 +183,7 @@ export function dispatchOrder(core: TomatoCore, orderId: string, attempts: numbe
   });
 }
 
-/** Durable Object alarm handler: expire offers, drain due jobs, schedule the next wake-up. */
+/** Durable Object alarm handler: expire offers, drain due jobs by surge-adjusted payout, re-arm. */
 export async function runAlarm(core: TomatoCore): Promise<void> {
   const started = Date.now();
   for (let pass = 0; pass < 60; pass++) {
@@ -245,7 +194,8 @@ export async function runAlarm(core: TomatoCore): Promise<void> {
       const expired = expireOffersTx(core, now);
       expiredOrders = Array.from(new Set(expired.map((o) => o.order_id)));
       dueJobs = core.all<Pick<JobRow, "id" | "order_id" | "attempts">>(
-        `SELECT id, order_id, attempts FROM jobs WHERE available_at <= ? ORDER BY available_at ASC, id ASC LIMIT 50`,
+        `SELECT id, order_id, attempts FROM jobs WHERE available_at <= ?
+         ORDER BY priority DESC, available_at ASC, id ASC LIMIT 50`,
         now,
       );
       for (const job of dueJobs) core.exec(`DELETE FROM jobs WHERE id = ?`, job.id);
@@ -290,6 +240,8 @@ export async function kickWaitingOrders(core: TomatoCore, now = Date.now()): Pro
 
 export function serializeOffer(core: TomatoCore, offer: OfferRow, now = Date.now()): Json {
   const order = getOrderRow(core, offer.order_id);
+  const basePayout = offer.base_payout ?? baseRiderPayout(order?.total ?? 0);
+  const riderPayout = offer.rider_payout ?? basePayout;
   return {
     offer_id: offer.id,
     order_id: offer.order_id,
@@ -302,6 +254,11 @@ export function serializeOffer(core: TomatoCore, offer: OfferRow, now = Date.now
     batch_size: offer.batch_size,
     route_sequence: offer.route_sequence,
     total: order?.total ?? null,
+    surge_multiplier: offer.surge_multiplier ?? 1,
+    surge_level: order?.surge_level ?? "NORMAL",
+    base_payout: basePayout,
+    rider_payout: riderPayout,
+    surge_bonus: offer.surge_bonus ?? Math.max(0, Math.round((riderPayout - basePayout) * 100) / 100),
     restaurant_id: order?.restaurant_id ?? null,
     order_status: order?.status ?? null,
     delivery: order ? { lat: order.delivery_lat, lng: order.delivery_lng } : null,

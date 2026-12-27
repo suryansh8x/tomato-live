@@ -1,62 +1,66 @@
 # Tomato Live — order dispatch & live tracking backend
 
-A single deployable backend for Tomato's city delivery marketplace: idempotent ordering, a payment-gated order state machine, geo-indexed rider location pings, queue-driven nearest-rider dispatch with 30-second offers and capacity limits, realtime customer tracking with live ETAs, signed payment webhooks, grounded AI support, ops delay classification, and 2-order route batching.
+A multi-city backend for Tomato's delivery marketplace: idempotent ordering, a payment-gated order state machine, geo-indexed rider location pings, queue-driven nearest-rider dispatch with 30-second offers and capacity limits, surge-aware payout priority, 2-order route batching, per-actor/IP rate limiting, realtime customer tracking with live ETAs, signed payment webhooks, grounded AI support, and ops delay classification. Each city runs in its own Durable Object shard selected at the edge.
 
 - **Live API:** <https://tomato-live.ag-precisionforge3dprototyping.workers.dev>
 - **Interactive docs:** <https://tomato-live.ag-precisionforge3dprototyping.workers.dev/docs>
 - **OpenAPI 3 JSON:** <https://tomato-live.ag-precisionforge3dprototyping.workers.dev/openapi.json>
 - **GitHub:** <https://github.com/suryansh8x/tomato-live>
 
-Deployment flags on the live URL: `ENABLE_EVAL=true`, `OFFER_TIMEOUT_SECONDS=30`, `RIDER_OFFLINE_SECONDS=60`, `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, `ADMIN_EMAIL=admin@tomato.local`, `ADMIN_PASSWORD=tomato-admin-demo`.
+Deployment flags on the live URL: `ENABLE_EVAL=true`, `OFFER_TIMEOUT_SECONDS=30`, `RIDER_OFFLINE_SECONDS=60`, `ENABLE_SURGE=true`, `SURGE_MAX_MULTIPLIER=3`, `RATE_LIMIT_ENABLED=true`, `DISPATCH_DEBOUNCE_MS=250`, `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`, `ADMIN_EMAIL=admin@tomato.local`, `ADMIN_PASSWORD=tomato-admin-demo`.
 
 ---
 
 ## Architecture
 
-One Cloudflare Worker deployment contains a thin HTTP edge and one city coordinator Durable Object (`TomatoCore`) with an embedded SQLite database, a durable job table, an alarm-driven dispatch worker, and an in-memory SSE/WebSocket hub.
+One Cloudflare Worker deployment contains a thin HTTP edge plus **one independent city coordinator Durable Object per city** (`TomatoCore`), each with its own embedded SQLite database, durable job queue, alarm-driven dispatch worker, surge calculator, rate-limit counters and SSE/WebSocket hub. The edge resolves the city (`X-City-Id` header, `?city=` query, or the `CITY_ID` default) and routes directly to `env.CORE.idFromName(city)`.
 
 ```
 Client / rider app / restaurant / payment provider
                     │  HTTPS + JWT, SSE or WebSocket
+                    │  X-City-Id: blr  (or ?city=blr; default CITY_ID)
                     ▼
-        Worker (src/index.ts)  ──  /docs, /openapi.json, /health, CORS
-                    │  /api/* forwarded to one city DO
-                    ▼
-   ┌───────────────────────────────────────────────────────────────┐
-   │ TomatoCore Durable Object (src/core.ts)                      │
-   │  SQLite: orders, offers, jobs, riders + rider_locations,     │
-   │          idempotency, payments, restaurants, customers        │
-   │  src/app.ts router + modules/                                 │
-   │   orders · riders · dispatch · payments · support · ops ·    │
-   │   queue · realtime                                            │
-   └───────────────────────────────────────────────────────────────┘
+   Worker edge (src/index.ts) ── /docs, /openapi.json, /health, CORS
+        │  resolveCity + rate-limit/actor context survive the hop
+        ├──────────────────────────┬──────────────────────────┐
+        ▼                          ▼                          ▼
+  DO "blr" (TomatoCore)      DO "del" (TomatoCore)      DO "mum" (TomatoCore)
+  SQLite: orders, offers,    SQLite: …                  SQLite: …
+  jobs, riders+locations,    Same code + migrations     Same code + migrations
+  rate_limits, idempotency,  Isolated data, queue,      Isolated data, queue,
+  payments, surge, SSE hub   alarms and rate buckets    alarms and rate buckets
 ```
 
 Why this shape:
 
 - **Atomic invariants without distributed locks.** A Durable Object handles one event at a time and `transactionSync` wraps every state change. Dispatch, offer acceptance, capacity accounting, and idempotency are decided inside one SQLite transaction. Conditional `UPDATE … RETURNING` statements are the final guard.
 - **Dispatch is never inside an HTTP request.** `POST /api/orders/:id/status` with `READY` only inserts a job into `jobs` and sets an alarm. The alarm handler (`runAlarm` → `dispatchOrder`) chooses riders, writes offers, expires offers, and re-offers. `POST …/accept` only flips an already-created offer to accepted.
-- **One deployable, no external services.** SQLite in the DO replaces a separate Redis/Postgres pair for this city scale; the location store uses an indexed geohash-5 cell column, and the durable lease-free queue is the `jobs` table. See [Location write scaling](#location-store-and-how-writes-scale) for how this maps to Redis GEO/PostGIS at larger scale.
+- **Multi-city by construction, one deployable.** Every city is a separate Durable Object with isolated orders, riders, offers, jobs, rate-limit counters and tracking sockets. Adding a city needs no schema or code change — send `X-City-Id: <city>` (or `?city=`); `/api/cities/:city/summary` routes straight to that shard. See [Location write scaling](#how-do-location-writes-scale) for sharding further *within* a very large city.
+- **One deployable, no external services.** SQLite in the DO replaces a separate Redis/Postgres pair for city scale; the location store uses an indexed geohash-5 cell column, the durable lease-free queue is the `jobs` table, and rate limits use the same transactional store. No cross-city lock or shared queue exists.
 
 Source layout:
 
 | Path | Role |
 | --- | --- |
-| `src/index.ts` | Worker entry: landing, `/docs`, `/openapi.json`, `/health`, CORS, proxy `/api/*` to the DO |
-| `src/core.ts` | Durable Object: schema, SQL helpers, SSE/WebSocket stream opening, alarm hook |
-| `src/app.ts` | Router + all HTTP handlers, auth/JWT checks, validation, error envelope |
-| `src/modules/orders.ts` | Order creation/idempotency, ETA recomputation, serialization, state transitions |
-| `src/modules/dispatch.ts` | Durable queue worker, geohash candidate query, offers, expiry, batching |
+| `src/index.ts` | Worker edge: city resolution/shard routing (`X-City-Id`/`?city=`), `/api/cities/:city/summary`, landing, `/docs`, `/openapi.json`, `/health`, CORS, proxy to the selected city DO |
+| `src/core.ts` | Per-city Durable Object: schema + additive column migrations, SQL helpers, SSE/WebSocket stream opening, alarm hook |
+| `src/app.ts` | Router + all HTTP handlers, rate-limit enforcement/headers, auth/JWT checks, validation, error envelope |
+| `src/modules/orders.ts` | Order creation/idempotency, surge snapshots, ETA, serialization, state transitions |
+| `src/modules/dispatch.ts` | Durable queue worker, offers, expiry, route batching, surge-adjusted payout locked on offers |
+| `src/modules/candidates.ts` | Geohash-indexed online-rider candidate query and shared capacity accounting |
+| `src/modules/surge.ts` | Deterministic surge multiplier, fee/payout quote, queue-priority calculation |
+| `src/modules/ratelimit.ts` | Route-aware fixed-window buckets and atomic SQLite UPSERT counters |
+| `src/modules/queue.ts` | Durable job queue, READY coalescing window, priority-aware waiting-order enqueue |
 | `src/modules/riders.ts` | Location ingestion, ETA fan-out, offers list, atomic accept, batch accept |
 | `src/modules/payments.ts` | Signed webhook verification, idempotent processing, payment gate |
 | `src/modules/support.ts` | Grounded tool-calling support agent |
 | `src/modules/ops.ts` | Ops delay classification endpoints |
 | `src/domain/state.ts`, `delay.ts` | Pure state machine rules and evidence-based delay classifier |
-| `src/lib/*` | JWT, HMAC/webhook signatures, geohash + haversine + ETA, validation, errors |
+| `src/lib/*` | JWT, HMAC/webhook signatures, geohash + haversine + ETA, city id validation, validation helpers, errors |
 | `src/openapi.ts`, `src/docs.ts` | OpenAPI document and Swagger UI page |
-| `tests/unit/*` | 27 Vitest unit tests |
-| `tests/integration.mjs` | 11 end-to-end scenarios (races, expiry, capacity, offline, SSE/WS, webhook, support) |
-| `scripts/simulate.mjs` | 100-rider / 200-order moving-rider simulator |
+| `tests/unit/*` | 33 Vitest unit tests (geo/geohash/ETA, state machine, delay classifier, JWT, webhook signatures, surge/payout priority, city ids, rate-limit rules) |
+| `tests/integration.mjs` | 14 end-to-end scenarios (races, expiry, capacity, offline, SSE/WS, webhook, support, route batching, surge-aware priority, multi-city isolation, rate-limit 429) |
+| `scripts/simulate.mjs` | 100-rider / 200-order (configurable 300) moving-rider simulator |
 
 ---
 
@@ -93,14 +97,16 @@ The same path covers a rider who simply never responds (alarm expires the offer 
 
 ### How do location writes scale?
 
-Current implementation (single city, zero external infrastructure):
+Current implementation (one isolated Durable Object per city, zero external infrastructure):
 
 - Each ping is a **single-row upsert** into `rider_locations(rider_id PK, lat, lng, geo_cell, last_seen)`. There is no per-ping history table, so write amplification is one row per 5 seconds per rider — 20 writes/sec for 100 riders, trivial for SQLite-in-a-DO.
 - `geo_cell` is a precision-5 geohash (~4.9 km × 4.9 km cell at Bengaluru) with an index. Nearest-rider lookup computes the cell range covering the 10 km dispatch radius, queries `WHERE geo_cell IN (≤36 cells) AND last_seen >= cutoff`, then applies exact haversine distance and capacity/candidate filters. It never scans all riders or all historical pings.
 - A ping only fans out ETA recalculation to that rider's active orders (usually 0–2 rows) and pushes SSE/WebSocket `location` events directly from the DO; it does not rebuild order timelines.
 - Online state is derived, not written: online iff `now - last_seen <= 60s`. Dispatch filters on `last_seen >= now - 60s`. A ping from an offline rider (or a rider freeing capacity via delivery) enqueues waiting `READY` orders.
 
-Scaling past one city coordinator: shard by `CITY_ID` (already a DO name key) and, inside a city, by geohash-5 cell for location rows. The ping path is then a Redis `GEOADD`/`GEOSEARCH` (or PostGIS `GEOGRAPHY(Point)` + GiST) with `last_seen` TTLs; the dispatch worker consumes `READY`/expiry events from a queue (SQS/Kafka/Redis Streams), claims offers using a Lua script or `UPDATE … WHERE status='PENDING'`, and publishes tracking events through Redis Pub/Sub or a fan-out service. The order/offer/capacity logic and the API contract stay the same — only the location store and event bus are swapped.
+**Multi-city scaling is implemented, not just documented.** The Worker edge resolves a city from `X-City-Id` / `?city=` (default `CITY_ID`) and routes to `env.CORE.idFromName(city)`, so every city gets its own SQLite store, queue, alarm worker, tracking hub and rate-limit table. City A's traffic, queue depth, surge and rate limits cannot affect City B; a city is added by sending its first request (no schema or deploy change). `GET /api/cities/:city/summary` addresses one shard directly for ops dashboards, and responses echo `X-City-Id`.
+
+**Scaling within a single very large city** (for example the 50k-orders/day target in one metropolis) is the next horizon: shard location rows by geohash-5 cell, use Redis `GEOADD`/`GEOSEARCH` (or PostGIS `GEOGRAPHY(Point)` + GiST) with `last_seen` TTLs for ping writes, and let dispatch shards consume `READY`/expiry events from a queue (SQS/Kafka/Redis Streams). Offers are claimed with a Lua script or `UPDATE … WHERE status='PENDING'` against a partitioned order store; tracking events fan out through Redis Pub/Sub. The surge, payout-priority, batching, capacity and API contracts remain unchanged — only the intra-city location/dispatch transport is swapped.
 
 ---
 
@@ -116,7 +122,24 @@ Base URL: `https://tomato-live.ag-precisionforge3dprototyping.workers.dev`. All 
 }
 ```
 
-`details` is optional. HTTP status usage: `400` validation/JSON, `401` auth/signature, `403` role/ownership, `404` not found, `405` method, `409` state/conflict/idempotency, `500` unexpected.
+`details` is optional. HTTP status usage: `400` validation/JSON or invalid city, `401` auth/signature, `403` role/ownership, `404` not found, `405` method, `409` state/conflict/idempotency, `429 RATE_LIMITED` (with `Retry-After` and `X-RateLimit-*`), `500` unexpected.
+
+### Multi-city routing
+
+Every city is its own Durable Object shard. Pick it per request with:
+
+- header `X-City-Id: blr` (sent by every subsequent API call), or
+- query `?city=blr` (handy for `EventSource` tracking URLs: `/api/orders/ord_…/track?token=…&city=blr`), or
+- no selector → the deployment default `CITY_ID` (`default`), preserving all single-city clients.
+
+City ids are 1–32 characters of `a-z`, `0-9`, `_`, `-` (case-insensitive, normalized to lowercase). Invalid ids fail closed with `400 INVALID_CITY_ID`. Successful proxied responses echo `X-City-Id`. `GET /api/cities/:city/summary` routes straight to that city's DO without needing a header; `GET /api/city/summary?city=<city>` and `X-City-Id` work too. Eval actors, tokens, orders, jobs, surge, rate-limit counters and tracking sockets are all scoped to the selected city. Create actors in the same city you use for orders.
+
+```bash
+BASE=https://tomato-live.ag-precisionforge3dprototyping.workers.dev
+curl -X POST "$BASE/api/eval/actors" -H 'X-City-Id: blr' -H 'Content-Type: application/json' \
+  -d '{"riders":5,"restaurants":1,"customers":2,"near":{"lat":12.9716,"lng":77.5946},"rider_capacity":2}'
+curl "$BASE/api/cities/blr/summary"
+```
 
 ### Auth and roles
 
@@ -140,8 +163,10 @@ HS256 JWTs (`Authorization: Bearer <token>`, or `?token=` for EventSource/tracki
 | `GET /api/orders/:id/track` | owner roles or admin, `?token=` supported | SSE stream; WebSocket if `Upgrade: websocket` |
 | `POST /api/payments/webhook` | `X-Signature` HMAC | Mock payment provider webhook |
 | `POST /api/support/ask` | optional bearer; capability `order_id` if omitted | Grounded “where is my order?” / “why is it late?” |
+| `GET /api/surge` | none (public pricing) | Live surge multiplier, demand/supply counts and optional `total` payout quote |
+| `GET /api/cities/:city/summary` | none (aggregate counters only) | Direct per-city shard summary |
 
-Everything else (extras used by tests/ops): `GET /api/orders`, `POST /api/orders/:id/cancel`, `POST /api/riders/:id/offers/:offerId/decline` (alias `/reject`), `POST /api/riders/:id/batches/:batchId/accept`, `GET /api/riders/:id`, `GET /api/riders/:id/location`, `GET /api/restaurants/:id`, `GET /api/ops/delays`, `POST /api/ops/delays/classify`, `GET /api/dispatch/stats`, `POST /api/eval/reset`, `GET /health`/`/api/health`, `GET /docs`, `GET /openapi.json`. Full schemas are in `/openapi.json`.
+Everything else (extras used by tests/ops): `GET /api/orders`, `POST /api/orders/:id/cancel`, `POST /api/riders/:id/offers/:offerId/decline` (alias `/reject`), `POST /api/riders/:id/batches/:batchId/accept`, `GET /api/riders/:id`, `GET /api/riders/:id/location`, `GET /api/restaurants/:id`, `GET /api/ops/delays`, `POST /api/ops/delays/classify`, `GET /api/dispatch/stats`, `GET /api/city/summary`, `POST /api/eval/reset`, `GET /health`/`/api/health`, `GET /docs`, `GET /openapi.json`. Full schemas are in `/openapi.json`. Rate-limit headers (`X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, `X-RateLimit-Bucket`) are included on API responses.
 
 ### Eval actors hook
 
@@ -162,7 +187,7 @@ Response `200`:
 }
 ```
 
-Riders and restaurants start exactly at `near` (online at creation with `last_seen = now`). Customers get deterministic destinations 1.6–3.0 km from `near` so ETAs are non-zero; orders may also pass explicit `delivery`/`delivery_lat`/`delivery_lng`, or nested `dropoff`/`destination`. Counts default to 0 and are capped at 1000 each; `rider_capacity` defaults to 2 (1–50). Disabled unless `ENABLE_EVAL=true`. `POST /api/eval/reset` wipes all tables, pending jobs and tracking connections for clean test runs.
+Riders and restaurants start exactly at `near` (online at creation with `last_seen = now`). Customers get deterministic destinations 1.6–3.0 km from `near` so ETAs are non-zero; orders may also pass explicit `delivery`/`delivery_lat`/`delivery_lng`, or nested `dropoff`/`destination`. Counts default to 0 and are capped at 1000 each; `rider_capacity` defaults to 2 (1–50). Disabled unless `ENABLE_EVAL=true`. `POST /api/eval/reset` wipes all tables, pending jobs, rate-limit counters and tracking connections for the **selected city** for clean test runs.
 
 ### Orders and idempotency
 
@@ -189,6 +214,10 @@ Order JSON (trimmed; full schema in OpenAPI):
 ```json
 {
   "id": "ord_…", "status": "READY", "total": 20, "currency": "USD",
+  "surge_multiplier": 1.25, "surge_level": "ELEVATED", "surge_fee": 5, "total_with_surge": 25,
+  "rider_payout": 5,
+  "surge": { "multiplier": 1.25, "level": "ELEVATED", "fee": 5, "total_with_surge": 25,
+             "base_rider_payout": 4, "rider_payout": 5, "surge_bonus": 1, "supply_slots": 1, "demand_orders": 2 },
   "payment_status": "SUCCEEDED", "paid": true, "paid_amount": 20, "payment_id": "evt_…",
   "customer_id": "cust_…", "restaurant_id": "rest_…",
   "restaurant": { "id": "rest_…", "name": "Restaurant 1", "lat": 12.9716, "lng": 77.5946 },
@@ -207,7 +236,7 @@ Order JSON (trimmed; full schema in OpenAPI):
 }
 ```
 
-`eta_seconds` is the remaining ETA derived from the last ETA anchor (`eta_seconds_stored + eta_updated_at - now`); each rider ping recomputes the anchor from the rider's new location. `eta_at` is the wall-clock delivery estimate.
+`total` is always the base total supplied/computed at creation; surge never rewrites it. `surge_multiplier`, `surge_level`, `surge_fee`, `total_with_surge`, `rider_payout` and the nested `surge` quote are refreshed at `READY` and again when an offer is written (see [Surge-aware assignment](#bonus-surge-aware-assignment)). `eta_seconds` is the remaining ETA derived from the last ETA anchor (`eta_seconds_stored + eta_updated_at - now`); each rider ping recomputes the anchor from the rider's new location. `eta_at` is the wall-clock delivery estimate.
 
 ### Order state machine
 
@@ -244,20 +273,21 @@ Content-Type: application/json
 
 ### Dispatch
 
-Configuration defaults: dispatch radius `10 km`, offer timeout `30s`, offline threshold `60s`, max 20 no-candidate retries with backoff `2s, 4s, 8s, 16s, 30s…`, rider speed `7 m/s`.
+Configuration defaults: dispatch radius `10 km`, offer timeout `30s`, offline threshold `60s`, max 20 no-candidate retries with backoff `2s, 4s, 8s, 16s, 30s…`, rider speed `7 m/s`, READY coalescing window `250 ms`.
 
-1. `READY` inserts/updates a `DISPATCH_ORDER` row in `jobs` inside the status transaction and sets the DO alarm to the earliest `available_at`/offer expiry.
-2. `TomatoCore.alarm()` → `runAlarm()`: expires elapsed offers, marks them `EXPIRED`, queues re-dispatch for affected `READY` orders, pops due jobs, and calls `dispatchOrder` for each. It processes up to 50 jobs per pass, loops while work is due (8s budget), then re-arms the alarm from the minimum of remaining job times and pending offer expiries.
+1. `READY` computes the order's surge quote and inserts/updates a `DISPATCH_ORDER` row in `jobs` inside the status transaction. The job carries `priority = surge-adjusted rider payout`. A short coalescing window opens at the first waiting `READY` (`now + DISPATCH_DEBOUNCE_MS`); additional `READY` requests arriving in that window share its deadline, so simultaneous orders are ordered by surge/payout rather than by which HTTP request landed first. The DO alarm is set to the earliest `available_at`/offer expiry.
+2. `TomatoCore.alarm()` → `runAlarm()`: expires elapsed offers, marks them `EXPIRED`, queues re-dispatch for affected `READY` orders, pops due jobs **ordered by `priority DESC, available_at ASC, id ASC`**, and calls `dispatchOrder` for each. It processes up to 50 jobs per pass, loops while work is due (8s budget), then re-arms the alarm from the minimum of remaining job times and pending offer expiries.
 3. `dispatchOrder` (inside one transaction):
    - skips unless the order is `READY`, unassigned, with no active pending offer;
-   - queries online riders (`last_seen >= now - 60s`) in the geohash cells covering the radius, excludes riders who ever had an offer for this order, computes exact haversine distance, and filters `capacity - active - pending > 0`; sorts by distance then rider id;
-   - writes a `PENDING` offer for the nearest rider with `expires_at = now + 30s` (and, as a bonus, may add a second order to the same route — see below);
+   - recomputes local surge and locks it onto the order/offer;
+   - queries online riders (`last_seen >= now - 60s`) in the geohash cells covering the radius, excludes riders who ever had an offer for this order, computes exact haversine distance, filters `capacity - active - pending > 0`, and sorts by distance then insertion order (equal distances);
+   - writes a `PENDING` offer for the nearest rider with `expires_at = now + 30s` (and may add a second order to the same route — see below);
    - if no candidate exists, increments `dispatch_rounds` and enqueues a retry up to 20 attempts. Triggers that reset/start retries immediately: an offline rider pinging back online, a rider freeing capacity after delivery/cancellation, and offer expiries.
-4. No candidate is ever chosen synchronously in an HTTP request; `GET /api/riders/:id/offers` returns only pending, unexpired offers.
+4. No candidate is ever chosen synchronously in an HTTP request; `GET /api/riders/:id/offers` returns only pending, unexpired offers. When the queue is contended, higher surge-adjusted payout jobs are dispatched first; an already-issued 30-second offer is never preempted.
 
 **Rider availability:** online iff `now - last_seen <= 60s`; the ping handler stores server time. Riders silent beyond 60s are skipped by dispatch. `GET /api/riders/:id` exposes `online`, `status`, `active_orders`, `pending_offers`, `available_capacity`.
 
-**Offer JSON:** `{ offer_id, order_id, status, expires_at, expires_in_seconds, created_at, distance_km, batch_id, batch_size, route_sequence, total, restaurant_id, order_status, delivery }`. Required keys `offer_id` and `order_id` are always present.
+**Offer JSON:** `{ offer_id, order_id, status, expires_at, expires_in_seconds, created_at, distance_km, batch_id, batch_size, route_sequence, total, surge_multiplier, surge_level, base_payout, rider_payout, surge_bonus, restaurant_id, order_status, delivery }`. Required keys `offer_id` and `order_id` are always present; payout terms shown on an offer are locked at offer creation.
 
 **Accept result:** `200 { ok: true, accepted: true, offer_id, order_id, rider_id, order: { … } }`. Errors: `404 OFFER_NOT_FOUND` (unknown or another rider's offer), `409 OFFER_EXPIRED`, `409 OFFER_ALREADY_ACCEPTED`, `409 ORDER_NOT_ASSIGNABLE`, `409 ORDER_ALREADY_ASSIGNED`, `409 RIDER_AT_CAPACITY`. A duplicate concurrent accept yields exactly one `200` and one `409`.
 
@@ -344,25 +374,78 @@ When the nearest eligible rider has at least two free slots, dispatch groups two
 
 ---
 
+## Bonus: surge-aware assignment
+
+Surge is computed deterministically from live local supply and demand (`src/modules/surge.ts`, enabled with `ENABLE_SURGE=true`):
+
+- **Demand:** paid (`payment_status = SUCCEEDED`), unassigned orders in `PLACED`, `ACCEPTED` or `READY` created within `SURGE_WINDOW_SECONDS` (default 1800s) whose restaurant is inside the dispatch radius (default 10 km, or `?radius_km=` on the quote endpoint).
+- **Supply:** sum of free slots (`capacity - active READY/PICKED_UP - pending offers`) of online riders inside the same radius.
+- **Multiplier steps:** `ratio = demand / supply_slots` → `<1.5` = 1.0 `NORMAL`, `<2.5` = 1.25 `ELEVATED`, `<4` = 1.5 `HIGH`, `<6` = 2.0 `HIGH`, `<9` = 2.5 `EXTREME`, else 3.0 `EXTREME`. Zero supply with positive demand jumps to the cap; everything is clamped by `SURGE_MAX_MULTIPLIER`.
+- **Payouts:** base rider payout = `max(2, 20% of base total)`; surge-adjusted payout = `base × multiplier`, rounded to cents; bonus = difference. The customer's `total` is never mutated: order JSON adds `surge_fee = total × (multiplier - 1)`, `total_with_surge`, `rider_payout`, `surge_level`, `surge_multiplier` and nested `surge` details. Offers lock `base_payout`, `rider_payout`, `surge_bonus`, `surge_multiplier` and `surge_level` at creation.
+- **Surge-aware dispatch priority:** `READY` jobs and woken waiting orders get queue `priority = rider_payout` (which already includes surge). The alarm worker drains due jobs `ORDER BY priority DESC`. A 250ms READY coalescing window (`DISPATCH_DEBOUNCE_MS`) makes concurrent `READY` requests share a dispatch deadline, so a higher-surge/higher-payout order wins scarce rider capacity instead of whichever request happened to arrive microseconds earlier. Issued offers are never preempted; after a rider accepts/delivers, the next waiting order is re-prioritized against fresh surge.
+- **Pricing API:** `GET /api/surge?lat=…&lng=…&radius_km=10&total=200` returns `{zone, center, enabled, multiplier, level, demand_orders, supply_slots, ratio, radius_km, window_seconds, max_multiplier, computed_at}` and, when `total` is supplied, `{total, fee, total_with_surge, base_rider_payout, rider_payout, surge_bonus, priority}`. Public; rate-limited as `surge_read`. `GET /api/dispatch/stats` reports the active surge configuration.
+- **Tested live in integration:** with one rider slot and two paid orders of 10 and 200 in the same zone, `/api/surge` reports `demand_orders=2, supply_slots=1, ratio=2 → 1.25× ELEVATED`; after both become `READY` together, the 200 order (payout 50 vs 2.5) is offered first with `rider_payout=50, surge_bonus=10, surge_fee=50`; the 10 order stays unassigned at 10 total, then is offered at 1.0× after the first delivery frees capacity.
+
+---
+
+## Rate limiting
+
+Every `/api/*` request passes through a fixed-window (60s) limiter inside the selected city's Durable Object before any handler or body parsing runs. Counters live in SQLite (`rate_limits(key, window_start, count)`) and advance with one atomic `INSERT … ON CONFLICT DO UPDATE … RETURNING count, window_start`, so parallel requests cannot lose increments. The bucket key is the authenticated actor (`<role>:<sub>`) where a valid JWT is present; anonymous/login/webhook endpoints are keyed by client IP (`CF-Connecting-IP`, then `X-Forwarded-For`, then local fallback). Invalid tokens are bucketed by IP and still receive `401` from the handler.
+
+| Bucket | Key | Limit / 60s | Applies to |
+| --- | --- | --- | --- |
+| `login` | IP | 60 | `POST /api/auth/login` (brute-force protection; even the correct password is blocked while limited) |
+| `eval` | IP | 600 | `/api/eval/*` (reset clears this city's counters too) |
+| `webhook` | IP | 3000 | `POST /api/payments/webhook` |
+| `support` | actor or IP | 120 | `POST /api/support/ask` |
+| `surge_read` | IP | 300 | `GET /api/surge` |
+| `order_create` | actor | 1200 | `POST /api/orders` |
+| `location_ping` | actor | 240 | `POST /api/riders/:id/location` |
+| `offers_poll` | actor | 1800 | `GET /api/riders/:id/offers` |
+| `offer_action` | actor | 300 | accept / decline / reject / batch accept |
+| `status_write` | actor | 3000 | `POST /api/orders/:id/status` and `/cancel` |
+| `track_connect` | actor | 240 | SSE / WebSocket track connections |
+| `ops` | actor | 600 | `/api/ops/*` |
+| `read` / `write` | actor or IP | 1800 / 600 | default GETs / other mutations |
+
+Limits are deliberately generous per actor so the 100-rider / 300-order stress profile is unaffected (20 location pings/sec across 100 riders = 12/min each; 300 order creates < 1200/min for one customer; 300 webhooks < 3000/min; 300 status transitions < 3000/min), while a single abusive actor or polling loop is stopped. Every API response carries `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset` (unix seconds), and `X-RateLimit-Bucket`; errors also keep the standard envelope. Exceeding a bucket returns:
+
+```http
+HTTP/1.1 429 Too Many Requests
+Retry-After: 47
+X-RateLimit-Limit: 60
+X-RateLimit-Remaining: 0
+X-RateLimit-Reset: 1798368047
+X-RateLimit-Bucket: login
+
+{ "error": { "code": "RATE_LIMITED", "message": "Rate limit exceeded for bucket 'login'; retry in 47s",
+             "details": { "bucket": "login", "limit": 60, "used": 61, "window_seconds": 60, "retry_after_seconds": 47 } },
+  "code": "RATE_LIMITED", "message": "Rate limit exceeded for bucket 'login'; retry in 47s" }
+```
+
+`RATE_LIMIT_ENABLED=false` disables enforcement (headers are still emitted with remaining equal to the limit). The integration suite drives 60 failed logins (all `401` with `X-RateLimit-Remaining` counting down), asserts the 61st is `429 RATE_LIMITED` with `Retry-After` and limit/remaining/reset/bucket headers, and confirms a valid admin login is also blocked once the bucket is exhausted.
+
+---
+
 ## Tests and simulator
 
 ```bash
 npm install
-npm test                    # 27 Vitest unit tests: geo/geohash/ETA, state machine, delay classifier, JWT, webhook signatures
-npm run test:integration    # 11 end-to-end scenarios against a fresh local wrangler dev (short test clocks)
+npm test                    # 33 Vitest unit tests: geo/geohash/ETA, state machine, delay classifier, JWT, webhook signatures, surge/payout priority, city ids, rate-limit rules
+npm run test:integration    # 14 end-to-end scenarios against a fresh local wrangler dev (short test clocks)
 npm run simulate            # 100 riders, 200 orders, live pings + signed payments + accepts + deliveries
 npm run typecheck
 ```
 
 - `tests/integration.mjs` starts `wrangler dev` on a temporary port and persist directory with `OFFER_TIMEOUT_SECONDS=2`, `RIDER_OFFLINE_SECONDS=6`, `DISPATCH_GRACE_SECONDS=2`, `MAX_DISPATCH_RETRIES=3`; set `BASE_URL=https://…` to run against an existing deployment (long-clock tests are skipped; add `ALLOW_RESET=1` to use `/api/eval/reset` between scenarios).
-- Scenarios: docs/health/error/eval validation; idempotent creation + replay/conflict; webhook forged/tampered/stale/replay/reuse/payment gate; full state machine + role + cancellation matrix; nearest-rider dispatch, concurrent duplicate accept, SSE query-token auth, live ETA via location pings, WebSocket snapshot; 30s (2s test) offer expiry → next rider and late-accept rejection; capacity 2 with third order waiting until a delivery frees a slot; offline detection + recovery ping; batching both READY orders on one route; grounded support + ops classification; 12-order/5-rider concurrent race with zero double assignments and zero capacity violations.
+- Scenarios: docs/health/error/eval validation; idempotent creation + replay/conflict; webhook forged/tampered/stale/replay/reuse/payment gate; full state machine + role + cancellation matrix; nearest-rider dispatch, concurrent duplicate accept, SSE query-token auth, live ETA via location pings, WebSocket snapshot; 30s (2s test) offer expiry → next rider and late-accept rejection; capacity 2 with third order waiting until a delivery frees a slot; offline detection + recovery ping; batching both READY orders on one route; **surge-aware priority** (live `/api/surge` quotes, 1.25× ELEVATED for 2 orders/1 slot, payout 50 vs 2.5, high-payout READY order offered first, low order 1.0× after delivery); **multi-city isolation** (`blr-test` vs `del-test` via `X-City-Id`, wrong-city 404, direct `/api/cities/:city/summary`, invalid city 400); grounded support + ops classification; 12-order/5-rider concurrent race with zero double assignments and zero capacity violations; **rate limiting** (60 login attempts → 401 with countdown headers, 61st → 429 `RATE_LIMITED` + `Retry-After`, correct password also blocked while limited).
 - **Simulator** (`scripts/simulate.mjs`): calls `/api/eval/actors` for `RIDERS=100, RESTAURANTS=5, CUSTOMERS=25`, moves every rider (random walk, ping every `PING_INTERVAL_MS=5000`), creates `ORDERS=200` idempotent orders, signs and sends payment webhooks, walks them through `ACCEPTED` → `READY`, polls each rider's offers, accepts, picks up and delivers, and independently tracks order→rider maps and per-rider active counts. Local run result:
 
   | Run | Result |
   | --- | --- |
   | local `wrangler dev` (200 orders, 100 riders, capacity 2) | 200/200 delivered, 200 pings, 0 double assignments, 0 capacity violations, 12.0s |
-  | local `wrangler dev` (300 orders, 100 riders, capacity 2) | 300/300 delivered, 300 pings, 0 double assignments, 0 capacity violations, 16.7s |
-  | **live Worker** (300 orders, 100 riders, capacity 2, poll every 2s) | 300/300 delivered, 500 pings, 300 offers accepted, 0 double assignments, 0 capacity violations, 0 request errors, 27.9s |
+  | local `wrangler dev` (300 orders, 100 riders, capacity 2, v1.1 with surge + rate limits) | 300/300 delivered, 200 pings, 0 double assignments, 0 capacity violations, 0 request errors, 10.8s |
+  | **live Worker** (300 orders, 100 riders, capacity 2, poll every 2s, v1.1) | 300/300 delivered, 400 pings, 300 offers accepted, 0 double assignments, 0 capacity violations, 0 request errors, 22.6s |
 
   The live run is within the evaluation target of 100 riders / 300 orders in 2 minutes. State was reset afterwards.
 
@@ -383,7 +466,7 @@ BASE_URL=https://tomato-live.ag-precisionforge3dprototyping.workers.dev RESET=1 
 | `PAYMENT_WEBHOOK_SECRET` | `whsec_aiopen_r2_test` on live | HMAC secret for mock provider events |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | `admin@tomato.local` / `tomato-admin-demo` | demo ops/admin login |
 | `ENABLE_EVAL` | `true` | exposes `/api/eval/actors` and `/api/eval/reset` |
-| `CITY_ID` | `default` | Durable Object name key; set per city to shard |
+| `CITY_ID` | `default` | Default city shard when neither `X-City-Id` nor `?city=` is sent |
 | `OFFER_TIMEOUT_SECONDS` | `30` | offer response window |
 | `RIDER_OFFLINE_SECONDS` | `60` | silence threshold before a rider is offline |
 | `DISPATCH_RADIUS_KM` | `10` | nearest eligible rider search radius |
@@ -393,6 +476,11 @@ BASE_URL=https://tomato-live.ag-precisionforge3dprototyping.workers.dev RESET=1 
 | `ACCEPT_SLA_SECONDS` / `DISPATCH_GRACE_SECONDS` | `120` / `120` | ops delay thresholds |
 | `MAX_DISPATCH_RETRIES` | `20` | no-candidate retry cap |
 | `WEBHOOK_TOLERANCE_SECONDS` | `300` | allowed `|now - t|` |
+| `ENABLE_SURGE` | `true` | enables surge multipliers/payout priority (false forces 1.0×) |
+| `SURGE_MAX_MULTIPLIER` | `3` | ceiling for surge steps |
+| `SURGE_WINDOW_SECONDS` | `1800` | lookback window for unassigned paid demand |
+| `DISPATCH_DEBOUNCE_MS` | `250` | READY coalescing window (0 disables coalescing) |
+| `RATE_LIMIT_ENABLED` | `true` | false disables 429 enforcement but keeps limit headers |
 
 Fresh deploy:
 
@@ -405,7 +493,7 @@ npx wrangler secret put ADMIN_PASSWORD
 npx wrangler deploy                                # builds src/index.ts, applies migration v1, enables workers.dev route
 ```
 
-`npm run build` produces `dist/index.js` with esbuild for direct API uploads. SQLite schema migration is idempotent (`CREATE TABLE IF NOT EXISTS`) and the DO migration tag `v1` creates the SQLite-backed class (`new_sqlite_classes: ["TomatoCore"]`).
+`npm run build` produces `dist/index.js` with esbuild for direct API uploads. SQLite schema migration is idempotent (`CREATE TABLE IF NOT EXISTS` plus `ensureColumn`/`ALTER TABLE ADD COLUMN` for v1.1 surge/payout/priority fields, so existing city DOs upgrade in place without losing data); the DO migration tag `v1` creates the SQLite-backed class (`new_sqlite_classes: ["TomatoCore"]`).
 
 ---
 
@@ -416,17 +504,18 @@ npx wrangler deploy                                # builds src/index.ts, applie
 | Auth/roles/validation/errors/docs | JWT HS256 for customer/restaurant/rider/admin; role+ownership checks; typed validation helpers; one error envelope; `/docs` Swagger UI + `/openapi.json` |
 | State machine + idempotency | Pure transition table in `domain/state.ts`; payment gate; cancellation role rules; idempotency table keyed by customer+key with raw-body hash conflict detection |
 | Location store | One indexed row per rider (`rider_locations`), geohash-5 cell index, exact haversine refinement, derived 60s online state, ETA fan-out only for active orders |
-| Dispatch under concurrency | Durable queue (`jobs` + DO alarm, never in HTTP), serialized `transactionSync`, conditional `UPDATE … RETURNING`, `UNIQUE(order_id, rider_id)`, capacity counted from live orders+offers; local 300-order/100-rider sim passes in 16.7s |
-| Realtime + ETA | SSE (unnamed JSON `data:` events, snapshot first, 15s heartbeats) and WebSocket on same URL; `location`, `status`, `payment_succeeded`, `rider_assigned`, `dispatch_update`; route-aware ETA recomputed per ping |
+| Dispatch under concurrency | Durable queue (`jobs` + DO alarm, never in HTTP), serialized `transactionSync`, conditional `UPDATE … RETURNING`, `UNIQUE(order_id, rider_id)`, capacity counted from live orders+offers, priority by surge-adjusted payout with READY coalescing; local 300-order/100-rider sim passes in 10.8s |
+| Realtime + ETA | SSE (unnamed JSON `data:` events, snapshot first, 15s heartbeats) and WebSocket on same URL; `location`, `status`, `payment_succeeded`, `rider_assigned`, `dispatch_update`; direct rider→customer ETA with 60s handoff buffer recomputed per ping |
 | Payment webhook | Raw-body HMAC-SHA256 with timestamp tolerance; forged/stale → 401; persisted event ids; duplicate → 200 no-op, id reuse with different payload → 409; `ACCEPTED` blocked until paid |
 | AI support + ops | Deterministic tool-calling agent with full trace; no status invented; ops overview/classify endpoints with order-based and text taxonomies |
-| Bonus | 2-order batch on one rider/route (both READY-before-dispatch and merge-with-existing-offer cases); individual or atomic batch accept; 12-order race test; 100-rider moving simulator |
+| Bonus | 2-order batch on one rider/route (READY-before-dispatch and merge-with-existing-offer cases); **surge-aware payout priority** (`/api/surge` quotes, surge fee/payout fields, 1.25× test and high-payout-first dispatch); **fixed-window rate limiting** (per-actor/IP buckets, atomic SQLite counters, 429 + Retry-After + X-RateLimit headers); 12-order race test; 100-rider moving simulator |
+| Multi-city | One isolated Durable Object per city selected by `X-City-Id`/`?city=` (default `CITY_ID`); direct `/api/cities/:city/summary` routing; two-city isolation integration test; responses echo `X-City-Id` |
 
 Deliberate limits, stated plainly:
 
-- **One Durable Object per city** is intentional for this evaluation's single-city, 300-order scale. The geohash-indexed location table and serialized transaction model are the correctness core; multi-city scaling is a sharding/Redis-GEO change described above, not hidden behind a leaky abstraction.
+- **Multi-city sharding is implemented; intra-city sharding is the next horizon.** Each city already runs in its own DO/shard with independent state, queue, alarms and rate limits; adding a city needs no deploy. Within a single very large city, location writes and dispatch would be sharded by geohash cell with Redis GEO/PostGIS + a partitioned queue as described in [How do location writes scale?](#how-do-location-writes-scale). The transaction and contract logic remain the correctness core.
 - **No real menu/catalog or password registration** is implemented; the eval hook issues actor JWTs and admin login is a seeded demo credential. Item names/prices come from the order body.
 - **Support agent is deterministic rather than LLM-generated.** This is a feature for groundedness: every sentence is templated from tool results and the full tool trace is returned. Swapping in an LLM tool-calling loop would preserve the tool layer.
-- **Payments are a mock provider**; refunds/partial capture are out of scope. Payment success records the reported amount; the signed event is authoritative.
+- **Payments are a mock provider**; refunds/partial capture are out of scope. Payment success records the reported amount; the signed event is authoritative. Surge fees/payouts are computed and reported, not charged through the mock webhook; `total` stays the base total.
 - **SSE/WebSocket fan-out is in-memory inside the DO**; clients that reconnect get a fresh snapshot. The hub cleans up on stream cancellation/abort and heartbeat failures.
-- **Lookup stores are single-city SQLite**, so point-in-time read scaling is bounded by one DO's throughput; the scale path is sharding location cells + queue fan-out as described in the location section.
+- **Rate limiter is fixed-window per city DO**, not a globally distributed limiter across cities; that matches the per-city shard isolation and needs no external store. An attacker spreading requests across many city ids gets separate per-actor buckets in each city.

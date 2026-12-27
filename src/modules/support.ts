@@ -10,7 +10,7 @@ import {
   serializeOrder,
   type Json,
 } from "./orders";
-import { nearestOnlineRiders } from "./dispatch";
+import { nearestOnlineRiders } from "./candidates";
 import type { OfferRow, OrderRow } from "../types";
 
 interface ToolCall {

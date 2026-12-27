@@ -14,7 +14,8 @@ import {
   readString,
   type JsonObject,
 } from "../lib/validate";
-import { enqueueDispatch, enqueueWaitingOrders, removeJobsForOrder } from "./queue";
+import { enqueueReadyDispatch, enqueueWaitingOrders, removeJobsForOrder } from "./queue";
+import { baseRiderPayout, surgeQuote } from "./surge";
 import type { CustomerRow, OfferRow, OrderRow, RestaurantRow, RiderLocationRow, RiderRow } from "../types";
 
 export type Json = Record<string, any>;
@@ -125,10 +126,32 @@ export function serializeOrder(core: TomatoCore, order: OrderRow, now = Date.now
     else if (order.eta_seconds !== null) etaAt = iso((order.eta_updated_at ?? order.updated_at) + order.eta_seconds * 1000);
   }
 
+  const surgeMultiplier = order.surge_multiplier ?? 1;
+  const surgeFee = order.surge_fee ?? 0;
+  const basePayout = baseRiderPayout(order.total);
+  const riderPayout = order.rider_payout && order.rider_payout > 0 ? order.rider_payout : basePayout;
+  const surge = {
+    multiplier: surgeMultiplier,
+    level: order.surge_level ?? "NORMAL",
+    fee: surgeFee,
+    total_with_surge: roundMoney(order.total + surgeFee),
+    base_rider_payout: basePayout,
+    rider_payout: riderPayout,
+    surge_bonus: roundMoney(riderPayout - basePayout),
+    supply_slots: order.surge_supply ?? 0,
+    demand_orders: order.surge_demand ?? 0,
+  };
+
   return {
     id: order.id,
     status: order.status,
     total: order.total,
+    surge_multiplier: surgeMultiplier,
+    surge_level: surge.level,
+    surge_fee: surgeFee,
+    total_with_surge: surge.total_with_surge,
+    rider_payout: riderPayout,
+    surge,
     currency: order.currency,
     payment_status: order.payment_status,
     paid: order.payment_status === "SUCCEEDED",
@@ -466,12 +489,14 @@ export function createOrder(
       prepSeconds,
     });
 
+    const surge = surgeQuote(core, { lat: restaurant.lat, lng: restaurant.lng }, cfg.dispatchRadiusKm, now, total);
     core.exec(
       `INSERT INTO orders (
         id, customer_id, restaurant_id, status, total, currency, payment_status, idempotency_key, request_hash,
         items_json, delivery_lat, delivery_lng, estimated_prep_seconds, promised_at, created_at, updated_at,
-        eta_seconds, eta_updated_at, distance_remaining_km
-      ) VALUES (?, ?, ?, 'PLACED', ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        eta_seconds, eta_updated_at, distance_remaining_km,
+        surge_multiplier, surge_fee, rider_payout, surge_level, surge_supply, surge_demand
+      ) VALUES (?, ?, ?, 'PLACED', ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       orderId,
       customerId,
       restaurantId,
@@ -489,6 +514,12 @@ export function createOrder(
       eta.etaSeconds,
       now,
       eta.distanceKm,
+      surge.multiplier,
+      surge.fee,
+      surge.rider_payout,
+      surge.level,
+      surge.supply_slots,
+      surge.demand_orders,
     );
 
     const row = getOrderRow(core, orderId)!;
@@ -564,18 +595,32 @@ export async function applyStatusUpdate(
       );
     } else if (target === "READY") {
       const eta = computeOrderEta(core, { ...order, accepted_at: order.accepted_at ?? now }, now, { status: "READY", riderId: null });
+      const restaurant = getRestaurantRow(core, order.restaurant_id);
+      const cfg = getConfig(core.env);
+      const surge = restaurant
+        ? surgeQuote(core, { lat: restaurant.lat, lng: restaurant.lng }, cfg.dispatchRadiusKm, now, order.total)
+        : null;
       core.exec(
-        `UPDATE orders SET status = ?, ready_at = ?, updated_at = ?, eta_seconds = ?, eta_updated_at = ?, distance_remaining_km = ?, dispatch_rounds = 0 WHERE id = ?`,
+        `UPDATE orders SET status = ?, ready_at = ?, updated_at = ?, eta_seconds = ?, eta_updated_at = ?, distance_remaining_km = ?, dispatch_rounds = 0,
+           surge_multiplier = ?, surge_fee = ?, rider_payout = ?, surge_level = ?, surge_supply = ?, surge_demand = ?
+         WHERE id = ?`,
         target,
         now,
         now,
         eta.etaSeconds,
         now,
         eta.distanceKm,
+        surge?.multiplier ?? 1,
+        surge?.fee ?? 0,
+        surge?.rider_payout ?? 0,
+        surge?.level ?? "NORMAL",
+        surge?.supply_slots ?? 0,
+        surge?.demand_orders ?? 0,
         orderId,
       );
-      // Queue only. The HTTP request never picks a rider; the alarm worker does.
-      enqueueDispatch(core, orderId, now, 0, now);
+      // Queue only. A short coalescing window lets simultaneous READY requests be
+      // prioritized by surge-adjusted payout before the alarm worker assigns scarce riders.
+      enqueueReadyDispatch(core, orderId, now, surge?.priority ?? 1, cfg.dispatchDebounceMs);
     } else if (target === "PICKED_UP") {
       const eta = computeOrderEta(core, order, now, { status: "PICKED_UP" });
       core.exec(

@@ -1,6 +1,8 @@
 import type { TomatoCore } from "./core";
-import { getConfig } from "./env";
+import { DEFAULT_NEAR, getConfig } from "./env";
 import { ApiError, errorResponse } from "./lib/errors";
+import { cityIdFromRequest } from "./lib/city";
+import { geohash5 } from "./lib/geo";
 import { sha256Hex, timingSafeEqualString } from "./lib/bytes";
 import { signJwt, verifyJwt, type Claims, type Role } from "./lib/jwt";
 import {
@@ -24,6 +26,8 @@ import { answerSupportQuestion } from "./modules/support";
 import { classifyForOps, listDelayClassifications } from "./modules/ops";
 import { expireOffersTx } from "./modules/dispatch";
 import { enqueueDispatch } from "./modules/queue";
+import { computeSurge, quoteFromBase } from "./modules/surge";
+import { consumeRateLimit, rateLimitRule, type RateLimitResult } from "./modules/ratelimit";
 
 interface Ctx {
   core: TomatoCore;
@@ -56,6 +60,22 @@ class Router {
   async handle(core: TomatoCore, req: Request): Promise<Response> {
     const url = new URL(req.url);
     const method = req.method.toUpperCase();
+    const ip =
+      req.headers.get("cf-connecting-ip") ||
+      req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
+      req.headers.get("x-real-ip") ||
+      "local";
+    let limitClaims: Claims | null = null;
+    try {
+      const token = bearerToken(req, url);
+      if (token) limitClaims = await verifyJwt(token, getConfig(core.env).jwtSecret);
+    } catch {
+      limitClaims = null;
+    }
+    const rule = rateLimitRule(method, url.pathname, limitClaims, ip);
+    const rate = consumeRateLimit(core, rule, Date.now());
+    if (!rate.allowed) return rateLimitedResponse(rate, rule.windowMs);
+
     let pathMatched = false;
     for (const route of this.routes) {
       const match = route.regex.exec(url.pathname);
@@ -70,11 +90,53 @@ class Router {
           params[key] = match[index + 1];
         }
       });
-      return route.handler({ core, req, url, params });
+      try {
+        const response = await route.handler({ core, req, url, params });
+        try {
+          applyRateHeaders(response.headers, rate);
+        } catch {
+          /* immutable response headers (e.g. some upgrade responses) */
+        }
+        return response;
+      } catch (err) {
+        if (err instanceof ApiError) {
+          const response = errorResponse(err);
+          try {
+            applyRateHeaders(response.headers, rate);
+          } catch {
+            /* ignore */
+          }
+          return response;
+        }
+        throw err;
+      }
     }
     if (pathMatched) throw new ApiError(405, "METHOD_NOT_ALLOWED", `${method} is not allowed on ${url.pathname}`);
     throw new ApiError(404, "NOT_FOUND", `No route matches ${method} ${url.pathname}`);
   }
+}
+
+function applyRateHeaders(headers: Headers, rate: RateLimitResult): void {
+  headers.set("X-RateLimit-Limit", String(rate.limit));
+  headers.set("X-RateLimit-Remaining", String(rate.remaining));
+  headers.set("X-RateLimit-Reset", String(Math.ceil(rate.resetAt / 1000)));
+  headers.set("X-RateLimit-Bucket", rate.bucket);
+}
+
+function rateLimitedResponse(rate: RateLimitResult, windowMs: number): Response {
+  const retryAfter = Math.max(1, Math.ceil((rate.resetAt - Date.now()) / 1000));
+  const res = errorResponse(
+    new ApiError(429, "RATE_LIMITED", `Rate limit exceeded for bucket '${rate.bucket}'; retry in ${retryAfter}s`, {
+      bucket: rate.bucket,
+      limit: rate.limit,
+      used: rate.used,
+      window_seconds: windowMs / 1000,
+      retry_after_seconds: retryAfter,
+    }),
+  );
+  applyRateHeaders(res.headers, rate);
+  res.headers.set("Retry-After", String(retryAfter));
+  return res;
 }
 
 function bearerToken(req: Request, url: URL): string | null {
@@ -171,6 +233,95 @@ router.add("POST", "/api/eval/reset", async ({ core }) => {
   if (!getConfig(core.env).enableEval) throw new ApiError(404, "EVAL_DISABLED", "Eval hooks are disabled on this deployment");
   core.resetAll();
   return jsonResponse({ ok: true, reset: true });
+});
+
+// ---------- Public pricing / surge ----------
+
+router.add("GET", "/api/surge", async ({ core, url }) => {
+  const cfg = getConfig(core.env);
+  const now = Date.now();
+  const latRaw = url.searchParams.get("lat");
+  const lngRaw = url.searchParams.get("lng");
+  let center = { ...DEFAULT_NEAR };
+  if (latRaw !== null || lngRaw !== null) {
+    const lat = latRaw === null ? NaN : Number(latRaw);
+    const lng = lngRaw === null ? NaN : Number(lngRaw);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      throw new ApiError(400, "VALIDATION_ERROR", "lat and lng query parameters must both be valid coordinates", {
+        field: "lat,lng",
+      });
+    }
+    center = { lat, lng };
+  }
+  let radius = cfg.dispatchRadiusKm;
+  const radiusRaw = url.searchParams.get("radius_km");
+  if (radiusRaw !== null) {
+    const value = Number(radiusRaw);
+    if (!Number.isFinite(value) || value < 0.1 || value > 50) {
+      throw new ApiError(400, "VALIDATION_ERROR", "radius_km must be between 0.1 and 50", { field: "radius_km" });
+    }
+    radius = value;
+  }
+  const base = computeSurge(core, center, radius, now);
+  const body: Record<string, unknown> = {
+    zone: geohash5(center.lat, center.lng),
+    center,
+    ...base,
+    computed_at: new Date(now).toISOString(),
+  };
+  const totalRaw = url.searchParams.get("total");
+  if (totalRaw !== null) {
+    const total = Number(totalRaw);
+    if (!Number.isFinite(total) || total < 0 || total > 10_000_000) {
+      throw new ApiError(400, "VALIDATION_ERROR", "total must be a non-negative number", { field: "total" });
+    }
+    const quote = quoteFromBase(base, total);
+    Object.assign(body, {
+      total: quote.total,
+      fee: quote.fee,
+      total_with_surge: quote.total_with_surge,
+      base_rider_payout: quote.base_rider_payout,
+      rider_payout: quote.rider_payout,
+      surge_bonus: quote.surge_bonus,
+      priority: quote.priority,
+    });
+  }
+  return jsonResponse(body, 200);
+});
+
+// ---------- City shard summary ----------
+
+router.add("GET", "/api/city/summary", async ({ core, req }) => {
+  const cfg = getConfig(core.env);
+  const now = Date.now();
+  const counts = (table: string, where = "1=1", bindings: unknown[] = []) =>
+    core.first<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`, ...bindings)?.n ?? 0;
+  return jsonResponse(
+    {
+      city_id: cityIdFromRequest(req, cfg.cityId),
+      generated_at: new Date(now).toISOString(),
+      orders: {
+        total: counts("orders"),
+        ready_waiting: counts("orders", "status = 'READY' AND rider_id IS NULL"),
+        active: counts("orders", "status IN ('ACCEPTED', 'READY', 'PICKED_UP')"),
+      },
+      riders: {
+        total: counts("riders"),
+        online: counts("rider_locations", "last_seen >= ?", [now - cfg.riderOfflineMs]),
+      },
+      offers: {
+        pending: counts("offers", "status = 'PENDING' AND expires_at > ?", [now]),
+        accepted: counts("offers", "status = 'ACCEPTED'"),
+      },
+      queue: {
+        pending_jobs: counts("jobs"),
+        due_jobs: counts("jobs", "available_at <= ?", [now]),
+      },
+      tracking_connections: core.hub.stats(),
+      features: { surge_enabled: cfg.enableSurge, rate_limit_enabled: cfg.rateLimitEnabled },
+    },
+    200,
+  );
 });
 
 // ---------- Orders ----------
@@ -449,9 +600,15 @@ router.add("GET", "/api/dispatch/stats", async ({ core, req, url }) => {
   if (expired.length > 0) await core.scheduleNextAlarm();
   const counts = (table: string, where = "1=1", bindings: unknown[] = []) =>
     core.first<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table} WHERE ${where}`, ...bindings)?.n ?? 0;
+  const cfg = getConfig(core.env);
   return jsonResponse(
     {
+      city_id: cityIdFromRequest(req, cfg.cityId),
       generated_at: new Date(now).toISOString(),
+      features: {
+        surge: { enabled: cfg.enableSurge, max_multiplier: cfg.surgeMaxMultiplier, window_seconds: cfg.surgeWindowSeconds, radius_km: cfg.dispatchRadiusKm },
+        rate_limit: { enabled: cfg.rateLimitEnabled },
+      },
       orders: {
         total: counts("orders"),
         by_status: Object.fromEntries(
@@ -473,7 +630,7 @@ router.add("GET", "/api/dispatch/stats", async ({ core, req, url }) => {
       },
       riders: {
         total: counts("riders"),
-        online: counts("rider_locations", "last_seen >= ?", [now - getConfig(core.env).riderOfflineMs]),
+        online: counts("rider_locations", "last_seen >= ?", [now - cfg.riderOfflineMs]),
       },
       tracking_connections: core.hub.stats(),
     },
