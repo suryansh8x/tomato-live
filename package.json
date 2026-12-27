@@ -1,0 +1,23 @@
+{
+  "name": "tomato-live",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Tomato Live — order dispatch and live tracking backend on Cloudflare Workers + Durable Objects",
+  "scripts": {
+    "dev": "wrangler dev --port 8787",
+    "deploy": "wrangler deploy",
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:integration": "node tests/integration.mjs",
+    "simulate": "node scripts/simulate.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261223.1",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.177.0"
+  }
+}

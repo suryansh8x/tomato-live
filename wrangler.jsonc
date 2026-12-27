@@ -1,0 +1,28 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tomato-live",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-20",
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  "durable_objects": {
+    "bindings": [{ "name": "CORE", "class_name": "TomatoCore" }]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["TomatoCore"] }
+  ],
+  "vars": {
+    "CITY_ID": "default",
+    "ENABLE_EVAL": "true",
+    "DISPATCH_RADIUS_KM": "10",
+    "OFFER_TIMEOUT_SECONDS": "30",
+    "RIDER_OFFLINE_SECONDS": "60",
+    "RIDER_SPEED_MPS": "7",
+    "PREP_SECONDS": "600",
+    "PROMISED_DELIVERY_SECONDS": "2700",
+    "ACCEPT_SLA_SECONDS": "120",
+    "DISPATCH_GRACE_SECONDS": "120",
+    "MAX_DISPATCH_RETRIES": "20",
+    "ADMIN_EMAIL": "admin@tomato.local"
+  }
+}
