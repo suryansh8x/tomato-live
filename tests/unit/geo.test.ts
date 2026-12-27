@@ -65,7 +65,7 @@ describe("ETA estimation", () => {
     expect(estimateEta({ ...base, status: "CANCELLED" }).etaSeconds).toBeNull();
   });
 
-  it("counts rider -> restaurant -> customer while READY and assigned", () => {
+  it("uses rider -> customer distance while READY and assigned", () => {
     const atRestaurant = estimateEta({ ...base, status: "READY", riderLocation: restaurant });
     const farAway = estimateEta({ ...base, status: "READY", riderLocation: { lat: 13.02, lng: 77.62 } });
     expect(atRestaurant.etaSeconds).toBeGreaterThan(200);

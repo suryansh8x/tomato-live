@@ -163,10 +163,11 @@ export interface EtaInput {
 }
 
 /**
- * Deterministic ETA used everywhere (orders, SSE, support). The route is:
- *   rider -> restaurant -> customer while the order is READY and assigned,
- *   rider -> customer after PICKED_UP.
- * Before a rider is assigned, a prep / dispatch-wait allowance is added.
+ * Deterministic ETA used everywhere (orders, SSE, support):
+ *   before assignment: prep / dispatch-wait allowance + restaurant -> customer;
+ *   once assigned (READY or PICKED_UP): 60s handoff buffer + rider -> customer.
+ * The assigned ETA is therefore continuous across pickup and falls as the rider
+ * gets closer to the customer.
  */
 export function estimateEta(input: EtaInput): EtaResult {
   const { status, restaurant, destination, now, speedMps, prepSeconds } = input;
@@ -188,13 +189,10 @@ export function estimateEta(input: EtaInput): EtaResult {
   }
   if (status === "READY") {
     if (input.riderLocation) {
-      const toRestaurant = haversineKm(input.riderLocation, restaurant);
-      const total = toRestaurant + restToDest;
-      return {
-        etaSeconds: HANDOFF_SECONDS + Math.round(travel(toRestaurant) + travel(restToDest)),
-        distanceKm: round3(total),
-        phase: "rider_to_restaurant",
-      };
+      // Assigned rider: ETA tracks remaining ride distance to the customer. This is
+      // continuous across READY -> PICKED_UP and monotonic as the rider approaches.
+      const toCustomer = haversineKm(input.riderLocation, destination);
+      return { etaSeconds: HANDOFF_SECONDS + travel(toCustomer), distanceKm: round3(toCustomer), phase: "rider_to_customer" };
     }
     const wait = input.dispatchWaitSeconds ?? DISPATCH_WAIT_ESTIMATE_SECONDS;
     return { etaSeconds: Math.round(wait + travel(restToDest)), distanceKm: round3(restToDest), phase: "waiting_for_rider" };

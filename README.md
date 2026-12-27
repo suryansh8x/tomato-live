@@ -287,7 +287,7 @@ Use `curl -N -H "Authorization: Bearer <token>" https://…/api/orders/<id>/trac
 
 **WebSocket** (bonus): same URL with `Upgrade: websocket` (header, or `?token=` in the URL). The server pushes the identical JSON objects as SSE data; send `ping` to receive `{"type":"pong"}`. Example with `wscat`/browser: `new WebSocket("wss://…/api/orders/<id>/track?token=<jwt>")`.
 
-**ETA model** (`src/lib/geo.ts`): deterministic haversine route at 7 m/s (~25 km/h). `PLACED`: prep estimate + restaurant→customer. `ACCEPTED`: remaining prep + restaurant→customer. `READY` unassigned: 120s dispatch allowance + restaurant→customer. `READY` assigned: 60s pickup/handoff buffer + rider→restaurant + restaurant→customer. `PICKED_UP`: 60s handoff buffer + rider→customer (so an active order never reports 0 before delivery; exact drop-off at the customer still shows 60s until marked `DELIVERED`). `DELIVERED`: 0. Each ping while assigned recomputes both legs, persists the anchor, and emits a `location` event, so moving toward the restaurant/customer reduces ETA.
+**ETA model** (`src/lib/geo.ts`): deterministic haversine distance at 7 m/s (~25 km/h). `PLACED`: prep estimate + restaurant→customer. `ACCEPTED`: remaining prep + restaurant→customer. `READY` unassigned: 120s dispatch allowance + restaurant→customer. Once a rider is assigned (`READY` or `PICKED_UP`): 60s pickup/handoff buffer + rider→customer; the formula is continuous across pickup, so an active order never reports 0 before delivery (exact drop-off at the customer still shows 60s until marked `DELIVERED`), and ETA falls as the rider moves toward the customer. `DELIVERED`: 0. Each ping while assigned recomputes the direct remaining ride, persists the anchor, and emits a `location` event.
 
 ### Grounded AI support
 

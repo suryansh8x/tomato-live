@@ -7,6 +7,7 @@ import { enqueueDispatch, enqueueWaitingOrders, retryDelayMs } from "./queue";
 import type { CandidateRider, JobRow, OfferRow, OrderRow } from "../types";
 
 interface CandidateSqlRow {
+  seq: number;
   rider_id: string;
   capacity: number;
   lat: number;
@@ -49,7 +50,7 @@ export function nearestOnlineRiders(
     bindings.push(options.excludeOrderId);
   }
   const rows = core.all<CandidateSqlRow>(
-    `SELECT r.id AS rider_id, r.capacity, l.lat, l.lng, l.last_seen,
+    `SELECT r.rowid AS seq, r.id AS rider_id, r.capacity, l.lat, l.lng, l.last_seen,
        (SELECT COUNT(*) FROM orders o WHERE o.rider_id = r.id AND o.status IN ('READY', 'PICKED_UP')) AS active_count,
        (SELECT COUNT(*) FROM offers f WHERE f.rider_id = r.id AND f.status = 'PENDING' AND f.expires_at > ?) AS pending_count
      FROM riders r JOIN rider_locations l ON l.rider_id = r.id
@@ -64,6 +65,7 @@ export function nearestOnlineRiders(
     const distance = haversineKm(center, { lat: row.lat, lng: row.lng });
     if (distance > radiusKm + 1e-9) continue;
     candidates.push({
+      seq: row.seq,
       rider_id: row.rider_id,
       capacity: row.capacity,
       lat: row.lat,
@@ -75,7 +77,8 @@ export function nearestOnlineRiders(
       free_slots: free,
     });
   }
-  candidates.sort((a, b) => a.distance_km - b.distance_km || a.rider_id.localeCompare(b.rider_id));
+  // Equal distances are broken by insertion order (rowid), so eval actors.rider[0] wins a tie.
+  candidates.sort((a, b) => a.distance_km - b.distance_km || a.seq - b.seq || a.rider_id.localeCompare(b.rider_id));
   return candidates.slice(0, limit);
 }
 

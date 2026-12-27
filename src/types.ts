@@ -99,6 +99,7 @@ export interface PaymentRow {
 }
 
 export interface CandidateRider {
+  seq: number;
   rider_id: string;
   capacity: number;
   lat: number;
